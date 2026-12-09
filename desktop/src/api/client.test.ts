@@ -1,19 +1,158 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   api,
+  apiGetBlob,
+  ApiResponseParseError,
   getApiUrl,
   getDefaultBaseUrl,
   rawRecordDiagnosticEvent,
   setAuthToken,
   setBaseUrl,
 } from './client'
+import { browserHost } from '../lib/desktopHost/browserHost'
 
 describe('api diagnostics reporting', () => {
+  it('passes cache bypass to fetch for an explicit image retry while keeping authentication', async () => {
+    setBaseUrl('http://127.0.0.1:3456')
+    setAuthToken('fixture-image-token')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('png', { status: 200 }))
+    await apiGetBlob('/preview-fs/s1/late.png', { cache: 'no-store' })
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:3456/preview-fs/s1/late.png', expect.objectContaining({
+      cache: 'no-store',
+      headers: expect.objectContaining({ Authorization: 'Bearer fixture-image-token' }),
+    }))
+  })
   afterEach(() => {
+    window.history.replaceState({}, '', '/')
     vi.useRealTimers()
     setAuthToken(null)
     setBaseUrl(getDefaultBaseUrl())
+    Reflect.deleteProperty(window, 'desktopHost')
     vi.restoreAllMocks()
+  })
+
+  it('never uploads public pairing material or errors to desktop diagnostics', async () => {
+    window.history.replaceState({}, '', '/remote#pair=fixture-secret')
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    await rawRecordDiagnosticEvent({ type: 'error', summary: 'fixture', details: { url: window.location.href } })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('recovers a desktop GET after the sidecar restarts on a new port', async () => {
+    const firstUrl = 'http://127.0.0.1:49231'
+    const recoveredUrl = 'http://127.0.0.1:49232'
+    const getServerUrl = vi.fn().mockResolvedValue(recoveredUrl)
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        ...browserHost.runtime,
+        getServerUrl,
+      },
+    }
+    setBaseUrl(firstUrl)
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input)
+      if (url === `${firstUrl}/api/sessions/session-1/messages`) {
+        return Promise.reject(new TypeError('Failed to fetch'))
+      }
+      if (url === `${recoveredUrl}/api/sessions/session-1/messages`) {
+        return Promise.resolve(Response.json({ messages: [] }))
+      }
+      return Promise.resolve(new Response(null, { status: 204 }))
+    })
+
+    await expect(api.get('/api/sessions/session-1/messages')).resolves.toEqual({ messages: [] })
+
+    expect(getServerUrl).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      `${firstUrl}/api/sessions/session-1/messages`,
+      `${recoveredUrl}/api/sessions/session-1/messages`,
+    ])
+  })
+
+  it('times out a GET while desktop server recovery is still pending', async () => {
+    let releaseRecovery!: (url: string) => void
+    const getServerUrl = vi.fn(() => new Promise<string>(resolve => { releaseRecovery = resolve }))
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: { ...browserHost.runtime, getServerUrl },
+    }
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'))
+
+    try {
+      await expect(api.get('/api/scheduled-tasks', { timeout: 20 }))
+        .rejects.toThrow('Request timed out')
+      expect(getServerUrl).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseRecovery('http://127.0.0.1:49232')
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+  })
+
+  it('does not replay a desktop mutation after a transport failure', async () => {
+    const getServerUrl = vi.fn().mockResolvedValue('http://127.0.0.1:49232')
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        ...browserHost.runtime,
+        getServerUrl,
+      },
+    }
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      if (String(input).endsWith('/api/providers/test')) {
+        return Promise.reject(new TypeError('Failed to fetch'))
+      }
+      return Promise.resolve(new Response(null, { status: 204 }))
+    })
+
+    await expect(api.post('/api/providers/test', { value: 'once' })).rejects.toThrow('Failed to fetch')
+
+    expect(getServerUrl).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/providers/test')))
+      .toHaveLength(1)
+  })
+
+  it('coalesces recovery when concurrent desktop GETs observe the same sidecar exit', async () => {
+    const firstUrl = 'http://127.0.0.1:49241'
+    const recoveredUrl = 'http://127.0.0.1:49242'
+    let releaseRecovery!: (url: string) => void
+    const getServerUrl = vi.fn(() => new Promise<string>(resolve => {
+      releaseRecovery = resolve
+    }))
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        ...browserHost.runtime,
+        getServerUrl,
+      },
+    }
+    setBaseUrl(firstUrl)
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input)
+      if (url.startsWith(firstUrl)) return Promise.reject(new TypeError('Failed to fetch'))
+      return Promise.resolve(Response.json({ url }))
+    })
+
+    const firstRequest = api.get<{ url: string }>('/api/sessions/session-1/messages')
+    const secondRequest = api.get<{ url: string }>('/api/sessions/session-2/messages')
+    await vi.waitFor(() => expect(getServerUrl).toHaveBeenCalledTimes(1))
+    releaseRecovery(recoveredUrl)
+
+    await expect(Promise.all([firstRequest, secondRequest])).resolves.toEqual([
+      { url: `${recoveredUrl}/api/sessions/session-1/messages` },
+      { url: `${recoveredUrl}/api/sessions/session-2/messages` },
+    ])
+    expect(getServerUrl).toHaveBeenCalledTimes(1)
   })
 
   it('does not send Authorization for default local requests', async () => {
@@ -117,6 +256,16 @@ describe('api diagnostics reporting', () => {
 
   it('propagates caller cancellation without reporting an API failure', async () => {
     const controller = new AbortController()
+    const getServerUrl = vi.fn().mockResolvedValue('http://127.0.0.1:49252')
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      runtime: {
+        ...browserHost.runtime,
+        getServerUrl,
+      },
+    }
     const fetchMock = vi.spyOn(globalThis, 'fetch')
     fetchMock.mockImplementation((_url, init) => new Promise<Response>((_, reject) => {
       init?.signal?.addEventListener('abort', () => {
@@ -131,6 +280,7 @@ describe('api diagnostics reporting', () => {
 
     await expect(request).rejects.toMatchObject({ name: 'AbortError' })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(getServerUrl).not.toHaveBeenCalled()
   })
 
   it('defaults local API requests to a 120 second timeout', async () => {
@@ -172,7 +322,8 @@ describe('api diagnostics reporting', () => {
         return Promise.resolve({
           ok: true,
           status: 200,
-          json: () => new Promise((_resolve, reject) => {
+          headers: new Headers(),
+          text: () => new Promise((_resolve, reject) => {
             bodyReadStarted = true
             requestSignal?.addEventListener('abort', () => {
               reject(new DOMException('The operation was aborted.', 'AbortError'))
@@ -269,5 +420,83 @@ describe('api diagnostics reporting', () => {
 
     expect(signal?.aborted).toBe(true)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('flags an oversized 200 body as too large without downloading it', async () => {
+    let bodyRead = false
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    fetchMock.mockImplementation(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'content-length': '541817705',
+        'content-type': 'application/json',
+      }),
+      text: () => {
+        bodyRead = true
+        return Promise.resolve('')
+      },
+    } as unknown as Response))
+
+    const error = await api.get('/api/sessions/huge/messages').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(ApiResponseParseError)
+    expect((error as ApiResponseParseError).tooLarge).toBe(true)
+    expect((error as ApiResponseParseError).bytes).toBe(541_817_705)
+    // Reading it would only burn memory: this runtime cannot make a string
+    // that long, so the answer is already known.
+    expect(bodyRead).toBe(false)
+  })
+
+  it('reports a truncated 200 body with byte counts instead of a bare SyntaxError', async () => {
+    const truncated = '{"messages":['
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    fetchMock.mockResolvedValue(new Response(truncated, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }))
+
+    const error = await api.get('/api/sessions/truncated/messages').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(ApiResponseParseError)
+    expect((error as ApiResponseParseError).tooLarge).toBe(false)
+    expect((error as ApiResponseParseError).readChars).toBe(truncated.length)
+
+    const diagnosticCall = fetchMock.mock.calls.find(
+      ([url]) => String(url).endsWith('/api/diagnostics/events'),
+    )
+    const details = JSON.parse(String((diagnosticCall?.[1] as RequestInit | undefined)?.body)).details
+    expect(details.readChars).toBe(truncated.length)
+    expect(details.contentType).toBe('application/json')
+  })
+
+  it('records responseReadMs in failure diagnostics when a request times out while reading the body', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      if (String(input).endsWith('/api/diagnostics/events')) {
+        return Promise.resolve(new Response(null, { status: 204 }))
+      }
+      const signal = init?.signal
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: () => new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        }),
+      } as unknown as Response)
+    })
+
+    const pending = api.get('/api/sessions/stalled/messages', { timeout: 500 }).catch((err: unknown) => err)
+    await vi.advanceTimersByTimeAsync(500)
+    const error = await pending
+
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('timed out')
+    const diagnosticCall = fetchMock.mock.calls.find(
+      ([url]) => String(url).endsWith('/api/diagnostics/events'),
+    )
+    const details = JSON.parse(String((diagnosticCall?.[1] as RequestInit | undefined)?.body)).details
+    expect(details.responseReadMs).toBeGreaterThanOrEqual(400)
   })
 })

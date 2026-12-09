@@ -25,19 +25,26 @@ import {
 } from '../../utils/swarm/teamHelpers.js'
 import { assignTeammateColor } from '../../utils/swarm/teammateLayoutManager.js'
 import {
+  beginTaskListLifecycle,
   ensureTasksDir,
+  readTaskListLifecycleState,
   resetTaskList,
   setLeaderTeamName,
+  withTaskListLifecycleLock,
 } from '../../utils/tasks.js'
 import { generateWordSlug } from '../../utils/words.js'
 import { TEAM_CREATE_TOOL_NAME } from './constants.js'
 import { getPrompt } from './prompt.js'
 import { renderToolUseMessage } from './UI.js'
+import { getTeamLeaderRuntime, isTeamReviewRequired } from '../../utils/swarm/teamPlanPolicy.js'
+import { ensureTeamDraft, validateTeamPlanGraph } from '../../utils/swarm/teamPlanStore.js'
+import { proposedTeamPlanSchema, resolveProposedTeamPlan, snapshotTeamAgents, teamPlanToolResult } from '../TeamPlanTool/context.js'
 
 const inputSchema = lazySchema(() =>
   z.strictObject({
     team_name: z.string().describe('Name for the new team to create.'),
     description: z.string().optional().describe('Team description/purpose.'),
+    plan: proposedTeamPlanSchema.optional().describe('Complete proposed roster and tasks. Saved as a draft for human review; does not start members.'),
     agent_type: z
       .string()
       .optional()
@@ -53,23 +60,10 @@ export type Output = {
   team_name: string
   team_file_path: string
   lead_agent_id: string
+  plan?: ReturnType<typeof teamPlanToolResult>
 }
 
 export type Input = z.infer<InputSchema>
-
-/**
- * Generates a unique team name by checking if the provided name already exists.
- * If the name already exists, generates a new word slug.
- */
-function generateUniqueTeamName(providedName: string): string {
-  // If the team doesn't exist, use the provided name
-  if (!readTeamFile(providedName)) {
-    return providedName
-  }
-
-  // Team exists, generate a new unique name
-  return generateWordSlug()
-}
 
 export const TeamCreateTool: Tool<InputSchema, Output> = buildTool({
   name: TEAM_CREATE_TOOL_NAME,
@@ -135,55 +129,100 @@ export const TeamCreateTool: Tool<InputSchema, Output> = buildTool({
 
     if (existingTeam) {
       throw new Error(
-        `Already leading team "${existingTeam}". A leader can only manage one team at a time. Use TeamDelete to end the current team before creating a new one.`,
+        `Already leading team "${existingTeam}". A leader can only manage one team at a time, and this team can take the new work: message its members with SendMessage, or add members with the Agent tool (team_name: "${existingTeam}"). Use TeamDelete only when the user wants this team replaced by a new one.`,
       )
     }
 
-    // If team already exists, generate a unique name instead of failing
-    const finalTeamName = generateUniqueTeamName(team_name)
-
-    // Generate a deterministic agent ID for the team lead
-    const leadAgentId = formatAgentId(TEAM_LEAD_NAME, finalTeamName)
     const leadAgentType = agent_type || TEAM_LEAD_NAME
-    // Get the team lead's current model from AppState (handles session model, settings, CLI override)
+    // Headless sessions carry the executing model in tool options; AppState can
+    // remain unset or stale after an SDK model change.
     const leadModel = parseUserSpecifiedModel(
-      appState.mainLoopModelForSession ??
+      context.options.mainLoopModel ??
+        appState.mainLoopModelForSession ??
         appState.mainLoopModel ??
         getDefaultMainLoopModel(),
     )
+    // Resolve before creating any durable team state so invalid preset/runtime
+    // input cannot leave a half-created desktop team behind.
+    const reviewRequired = isTeamReviewRequired()
+    const proposedPlan = reviewRequired && input.plan
+      ? resolveProposedTeamPlan(input.plan, context) : undefined
+    const agentCatalog = reviewRequired ? proposedPlan?.agentCatalog ?? snapshotTeamAgents(context) : undefined
+    if (proposedPlan) validateTeamPlanGraph(proposedPlan)
+    const leaderRuntime = reviewRequired ? getTeamLeaderRuntime(leadModel) : undefined
+    if (input.plan && !reviewRequired) throw new Error('Team plan review requires a desktop session.')
 
-    const teamFilePath = getTeamFilePath(finalTeamName)
+    let candidateName = team_name
+    let created: {
+      finalTeamName: string
+      leadAgentId: string
+      teamFile: TeamFile
+    } | undefined
+    while (!created) {
+      const finalTeamName = candidateName
+      const taskListId = sanitizeName(finalTeamName)
+      created = await withTaskListLifecycleLock(taskListId, async () => {
+        // Name reservation and lifecycle creation are one cross-process
+        // transaction. A pre-lock existence check allowed two leaders to both
+        // create the same absent Team and overwrite each other's generation.
+        const lifecycleState = await readTaskListLifecycleState(taskListId)
+        if (
+          readTeamFile(finalTeamName) ||
+          (!lifecycleState.deleted && lifecycleState.activeIdentity)
+        ) return undefined
 
-    const teamFile: TeamFile = {
-      name: finalTeamName,
-      description: _description,
-      createdAt: Date.now(),
-      leadAgentId,
-      leadSessionId: getSessionId(), // Store actual session ID for team discovery
-      members: [
-        {
-          agentId: leadAgentId,
-          name: TEAM_LEAD_NAME,
-          agentType: leadAgentType,
-          model: leadModel,
-          joinedAt: Date.now(),
-          tmuxPaneId: '',
-          cwd: getCwd(),
-          subscriptions: [],
-        },
-      ],
+        const leadAgentId = formatAgentId(TEAM_LEAD_NAME, finalTeamName)
+        const createdAt = Date.now()
+        const teamFile: TeamFile = {
+          name: finalTeamName,
+          description: _description,
+          createdAt,
+          leadAgentId,
+          leadSessionId: getSessionId(), // Store actual session ID for team discovery
+          members: [
+            {
+              agentId: leadAgentId,
+              name: TEAM_LEAD_NAME,
+              agentType: leadAgentType,
+              model: leadModel,
+              joinedAt: createdAt,
+              tmuxPaneId: '',
+              cwd: getCwd(),
+              subscriptions: [],
+            },
+          ],
+        }
+
+        // The durable generation invalidates a writer or cleanup call queued
+        // by an older same-name Team before any new config/task state is exposed.
+        const lifecycle = await beginTaskListLifecycle(taskListId, {
+          teamName: finalTeamName,
+          createdAt: teamFile.createdAt,
+          ...(teamFile.leadSessionId
+            ? { leadSessionId: teamFile.leadSessionId }
+            : {}),
+        })
+        await writeTeamFileAsync(finalTeamName, teamFile)
+        // Track for session-end cleanup — teams were left on disk forever
+        // unless explicitly TeamDelete'd (gh-32730).
+        registerTeamForSessionCleanup(finalTeamName, lifecycle)
+
+        // Reset and create the corresponding task list directory (Team =
+        // Project = TaskList). This ensures task numbering starts fresh at 1.
+        await resetTaskList(taskListId)
+        await ensureTasksDir(taskListId)
+        return { finalTeamName, leadAgentId, teamFile }
+      })
+      if (!created) candidateName = generateWordSlug()
     }
 
-    await writeTeamFileAsync(finalTeamName, teamFile)
-    // Track for session-end cleanup — teams were left on disk forever
-    // unless explicitly TeamDelete'd (gh-32730).
-    registerTeamForSessionCleanup(finalTeamName)
-
-    // Reset and create the corresponding task list directory (Team = Project = TaskList)
-    // This ensures task numbering starts fresh at 1 for each new swarm
-    const taskListId = sanitizeName(finalTeamName)
-    await resetTaskList(taskListId)
-    await ensureTasksDir(taskListId)
+    const { finalTeamName, leadAgentId, teamFile } = created
+    const teamFilePath = getTeamFilePath(finalTeamName)
+    const draft = leaderRuntime ? await ensureTeamDraft(finalTeamName, getSessionId(), leaderRuntime, {
+      workDir: getCwd(),
+      agentCatalog,
+      ...proposedPlan,
+    }) : undefined
 
     // Register the team name so getTaskListId() returns it for the leader.
     // Without this, the leader falls through to getSessionId() and writes tasks
@@ -232,6 +271,7 @@ export const TeamCreateTool: Tool<InputSchema, Output> = buildTool({
         team_name: finalTeamName,
         team_file_path: teamFilePath,
         lead_agent_id: leadAgentId,
+        ...(draft ? { plan: teamPlanToolResult(draft) } : {}),
       },
     }
   },

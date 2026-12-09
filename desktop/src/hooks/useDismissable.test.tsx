@@ -149,6 +149,22 @@ describe('useDismissable', () => {
     expect(onDismiss).toHaveBeenCalledWith('resize')
   })
 
+  it('does not treat scrolling inside the overlay as a viewport change', () => {
+    // The scroll listener is on capture, so a scroll container *inside* the
+    // overlay reaches it too. Closing there makes an overlay that has its own
+    // scrollbar impossible to scroll.
+    const onDismiss = vi.fn()
+    render(<Harness onDismiss={onDismiss} closeOnViewportChange />)
+
+    fireEvent.scroll(screen.getByTestId('panel'))
+    expect(onDismiss).not.toHaveBeenCalled()
+
+    // ...while a scroll anywhere else still closes it, which is the whole point
+    // of watching for viewport changes: the anchor has moved.
+    fireEvent.scroll(screen.getByTestId('outside'))
+    expect(onDismiss).toHaveBeenCalledWith('scroll')
+  })
+
   it('ignores viewport changes by default', () => {
     const onDismiss = vi.fn()
     render(<Harness onDismiss={onDismiss} />)
@@ -195,6 +211,39 @@ describe('useDismissable', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))
     fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onDismiss).not.toHaveBeenCalled()
+  })
+})
+
+describe('useDismissable with embedded pages', () => {
+  // A page in a `<webview>` never reports its pointer events to the app's
+  // document; clicking into it only blurs the window and moves focus onto the
+  // element. That is the outside click a menu over the workspace browser sees.
+  function focusEmbedded(element: HTMLElement) {
+    element.tabIndex = -1
+    element.focus()
+    window.dispatchEvent(new Event('blur'))
+  }
+
+  it('dismisses when focus moves into an embedded page outside the overlay', async () => {
+    const onDismiss = vi.fn()
+    render(<Harness onDismiss={onDismiss} />)
+    const page = document.createElement('webview')
+    document.body.appendChild(page)
+    focusEmbedded(page)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(onDismiss).toHaveBeenCalledWith('outside')
+    page.remove()
+  })
+
+  it('stays open when the window blurs for another app or for a frame inside the overlay', async () => {
+    const onDismiss = vi.fn()
+    render(<Harness onDismiss={onDismiss} />)
+    window.dispatchEvent(new Event('blur'))
+    const frame = document.createElement('iframe')
+    screen.getByTestId('panel').appendChild(frame)
+    focusEmbedded(frame)
+    await new Promise((resolve) => setTimeout(resolve, 0))
     expect(onDismiss).not.toHaveBeenCalled()
   })
 })

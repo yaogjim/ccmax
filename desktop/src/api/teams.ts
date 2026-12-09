@@ -6,6 +6,7 @@ import type {
   TeamWorkbenchSessionTimeline,
 } from '../types/team'
 import type { AgentTaskNotification } from '../types/chat'
+import type { TeamMemberRuntimeIdentity, TeamRuntimeControlAction, TeamRuntimeControlView } from '../../../src/shared/teamRuntimeControl'
 
 type TeamsResponse = { teams: TeamSummary[] }
 
@@ -17,6 +18,7 @@ type TranscriptMessage = {
   model?: string
   parentToolUseId?: string
   toolUseResult?: unknown
+  durationMs?: number
 }
 
 type TranscriptResponse = {
@@ -25,6 +27,8 @@ type TranscriptResponse = {
   taskNotifications?: AgentTaskNotification[]
   /** Physical transcript fragments that own this member's nested activity. */
   ownerAgentIds?: string[]
+  /** Where this member's work on each team task starts and ends. */
+  taskAnchors?: TeamTaskAnchor[]
   signature?: string
   cursor?: string
   afterOrdinal?: number
@@ -39,7 +43,35 @@ type TranscriptOptions = {
   incarnationId?: string
 }
 
+export type TeamTaskAnchor = {
+  taskId: string
+  status: 'pending' | 'in_progress' | 'completed'
+  messageId: string
+  timestamp: string
+}
+
 export type { TranscriptMessage }
+
+/** `providerId: null` is Claude Official. */
+export type MemberRuntimeUpdate = {
+  providerId: string | null
+  modelId: string
+  effortLevel?: string
+} & TeamMemberRuntimeIdentity
+
+export type MemberRuntimeUpdateResponse = {
+  ok: true
+  member: {
+    agentId: string
+    name?: string
+    model?: string
+    providerId?: string | null
+    providerName?: string
+  }
+  control?: TeamRuntimeControlView
+}
+
+export type TeamRuntimeAction = TeamRuntimeControlAction
 
 export const teamsApi = {
   list() {
@@ -53,6 +85,21 @@ export const teamsApi = {
   getWorkbench(name: string) {
     return api.get<TeamWorkbenchSnapshot>(
       `/api/teams/${encodeURIComponent(name)}/workbench`,
+    )
+  },
+
+  getRuntimeControl(name: string, identity: Pick<TeamRuntimeAction, 'leadSessionId' | 'incarnationId'>) {
+    const params = new URLSearchParams(identity)
+    return api.get<{ control: TeamRuntimeControlView | null }>(
+      `/api/teams/${encodeURIComponent(name)}/runtime-control?${params.toString()}`,
+    )
+  },
+
+  /** A labelled human action resumes the eligible team and its lead together. */
+  resumeRuntime(name: string, action: TeamRuntimeAction) {
+    return api.post<{ control: TeamRuntimeControlView }>(
+      `/api/teams/${encodeURIComponent(name)}/runtime-control/resume`,
+      action,
     )
   },
 
@@ -96,6 +143,17 @@ export const teamsApi = {
     return api.post<{ ok: true }>(
       `/api/teams/${encodeURIComponent(teamName)}/members/${encodeURIComponent(agentId)}/messages`,
       { content },
+    )
+  },
+
+  /**
+   * Saves a paused member's model through its own team and CLI identity.
+   * Saving does not resume it. Never route this through the session runtime.
+   */
+  updateMemberRuntime(teamName: string, agentId: string, runtime: MemberRuntimeUpdate) {
+    return api.patch<MemberRuntimeUpdateResponse>(
+      `/api/teams/${encodeURIComponent(teamName)}/members/${encodeURIComponent(agentId)}/runtime`,
+      runtime,
     )
   },
 

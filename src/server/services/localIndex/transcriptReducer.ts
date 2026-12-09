@@ -4,9 +4,13 @@ import { extractShotCountFromAssistantContent } from '../../../utils/shotStats.j
 import { normalizeDriveRootPathForPlatform } from '../windowsDrivePath.js'
 import {
   activeGapMs,
+  claimUsageIncrement,
   estimateCostUSD,
   isBillableUsageRecord,
   usageRecordKey,
+  type PricedTokens,
+  type UsageIncrement,
+  type UsageLedger,
 } from '../../../utils/usageAccounting.js'
 import type {
   ActivityDailyProjection,
@@ -56,6 +60,7 @@ type ReducerEntry = {
   timestamp?: string
   customTitle?: unknown
   aiTitle?: unknown
+  agentProfile?: unknown
   permissionMode?: unknown
   requestId?: unknown
   version?: unknown
@@ -72,6 +77,7 @@ type ReducerEntry = {
 }
 
 type ReducerState = {
+  isTeamWorker: boolean
   fallbackCreatedAt: string
   fallbackModifiedAt: string
   fallbackWorkDir: string | null
@@ -85,10 +91,12 @@ type ReducerState = {
   customTitle: string | null
   latestWorkDir: string | null
   latestCwd: string | null
+  agentProfile: 'standard' | 'lean'
   permissionMode: string | undefined
   runtimeProviderId: string | null | undefined
   runtimeModelId: string | undefined
   effortLevel: string | undefined
+  openAIFastMode: boolean | undefined
   repository: PersistedRepositorySession | undefined
   worktreeSession: PersistedWorktreeSession | null | undefined
   nextOrdinal: number
@@ -109,17 +117,19 @@ type ReducerState = {
   activityModels: Map<string, ActivityModelProjection>
   activityTools: Map<string, ActivityNamedUsageProjection>
   activitySkills: Map<string, ActivityNamedUsageProjection>
-  // (message.id, requestId) pairs whose usage has already been counted for this source. Claude
-  // Code writes one JSONL line per content block of an assistant message — a turn with thinking,
-  // text and 12 tool_use blocks is 14 lines — and every one of them repeats the same complete
-  // `usage` object. Without this the tokens of a single reply get counted once per block; on real
-  // transcripts that inflated the total by 2.2x. Lives only in memory alongside the projection
-  // Maps: a full re-read starts empty (correct), and an incremental read clones it forward.
-  activityUsageKeys: Set<string>
+  // Usage already counted per (message.id, requestId) for this source. Claude Code writes one
+  // JSONL line per content block of an assistant message — a turn with thinking, text and 12
+  // tool_use blocks is 14 lines — and each repeats a `usage` object. Counting every line inflated
+  // real transcripts 2.2x; counting only the first under-counted replies whose first line carried
+  // zero/partial usage. The ledger keeps the per-field maximum seen and bills only the excess.
+  // Lives only in memory alongside the projection Maps: a full re-read starts empty (correct),
+  // and an incremental read clones it forward.
+  activityUsageLedger: UsageLedger
 }
 
 export type TranscriptReductionOptions = {
   isSubagent?: boolean
+  validateRetainedMetadata?: (entry: Record<string, unknown>) => void
 }
 
 const projectionStates = new WeakMap<TranscriptProjection, ReducerState>()
@@ -133,6 +143,25 @@ const VALID_SESSION_PERMISSION_MODES = new Set([
   'auto',
 ])
 const VALID_SESSION_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+
+export function resolveSessionEffortLevel(
+  record: Record<string, unknown>,
+  previous: string | undefined,
+): string | undefined {
+  if (typeof record.effortLevel === 'string' && VALID_SESSION_EFFORT_LEVELS.has(record.effortLevel)) {
+    return record.effortLevel
+  }
+  // A complete runtime selection replaces the previous selection, including
+  // its effort override. Historical partial metadata remains a patch.
+  if (
+    (record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string') &&
+    typeof record.runtimeModelId === 'string' && record.runtimeModelId.length > 0
+  ) {
+    return undefined
+  }
+  return previous
+}
+
 const ACTIVITY_TRANSCRIPT_MESSAGE_TYPES = new Set([
   'user',
   'assistant',
@@ -220,7 +249,9 @@ function cloneState(state: ReducerState): ReducerState {
     activitySkills: new Map(
       [...state.activitySkills].map(([key, value]) => [key, { ...value }]),
     ),
-    activityUsageKeys: new Set(state.activityUsageKeys),
+    activityUsageLedger: new Map(
+      [...state.activityUsageLedger].map(([key, value]) => [key, { ...value }]),
+    ),
   }
 }
 
@@ -244,10 +275,13 @@ function createInitialState(
     customTitle: null,
     latestWorkDir: null,
     latestCwd: null,
+    agentProfile: 'standard',
     permissionMode: undefined,
     runtimeProviderId: undefined,
     runtimeModelId: undefined,
     effortLevel: undefined,
+    openAIFastMode: undefined,
+    isTeamWorker: false,
     repository: undefined,
     worktreeSession: undefined,
     nextOrdinal: 0,
@@ -285,7 +319,7 @@ function createInitialState(
         { ...skill },
       ]),
     ),
-    activityUsageKeys: new Set(),
+    activityUsageLedger: new Map(),
   }
 }
 
@@ -328,15 +362,27 @@ function usageIdentity(entry: ReducerEntry) {
 }
 
 /**
- * Claim this usage record, returning false when its key was already counted — i.e. this line is
- * another content block of a reply already accounted for.
+ * Fold this line's usage into the reply's running total and return what it adds. Another
+ * content-block line of an already-counted reply adds only the fields that grew.
  */
-function claimUsageRecord(state: ReducerState, entry: ReducerEntry, suffix = ''): boolean {
+function claimUsageRecord(
+  state: ReducerState,
+  entry: ReducerEntry,
+  tokens: PricedTokens,
+  suffix = '',
+): UsageIncrement {
   const key = usageRecordKey(usageIdentity(entry), suffix)
-  if (key === null) return true
-  if (state.activityUsageKeys.has(key)) return false
-  state.activityUsageKeys.add(key)
-  return true
+  return claimUsageIncrement(state.activityUsageLedger, key, tokens)
+}
+
+function pricedTokens(usage: ReducerUsage): PricedTokens {
+  return {
+    inputTokens: usage.input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
+    cacheCreationInputTokens: cacheCreationTokens(usage),
+    webSearchRequests: usage.server_tool_use?.web_search_requests ?? 0,
+  }
 }
 
 function cacheCreationTokens(usage: ReducerUsage): number {
@@ -351,7 +397,8 @@ function accumulateUsage(
   state: ReducerState,
   date: string,
   model: string,
-  usage: ReducerUsage,
+  speed: string | undefined,
+  increment: UsageIncrement,
 ): void {
   const key = `${date}\0${model}`
   let aggregate = state.activityModels.get(key)
@@ -370,32 +417,22 @@ function accumulateUsage(
     }
     state.activityModels.set(key, aggregate)
   }
-  const inputTokens = usage.input_tokens ?? 0
-  const outputTokens = usage.output_tokens ?? 0
-  const cacheReadInputTokens = usage.cache_read_input_tokens ?? 0
-  const cacheCreationInputTokens = cacheCreationTokens(usage)
-  const webSearchRequests = usage.server_tool_use?.web_search_requests ?? 0
+  const { delta, total, previous } = increment
 
-  aggregate.inputTokens += inputTokens
-  aggregate.outputTokens += outputTokens
-  aggregate.cacheReadInputTokens += cacheReadInputTokens
-  aggregate.cacheCreationInputTokens += cacheCreationInputTokens
-  aggregate.webSearchRequests += webSearchRequests
+  aggregate.inputTokens += delta.inputTokens
+  aggregate.outputTokens += delta.outputTokens
+  aggregate.cacheReadInputTokens += delta.cacheReadInputTokens
+  aggregate.cacheCreationInputTokens += delta.cacheCreationInputTokens
+  aggregate.webSearchRequests += delta.webSearchRequests
 
   // A model we have no published rates for (every third-party provider) contributes tokens but no
-  // dollars — see modelPricing.ts for why a null must never be folded in as a zero.
-  const cost = estimateCostUSD(
-    model,
-    {
-      inputTokens,
-      outputTokens,
-      cacheReadInputTokens,
-      cacheCreationInputTokens,
-      webSearchRequests,
-    },
-    usage.speed,
-  )
-  if (cost !== null) aggregate.costUSD += cost
+  // dollars — see modelPricing.ts for why a null must never be folded in as a zero. Priced on the
+  // reply's running total and billed as the difference, so a prompt-length tier is decided by the
+  // whole prompt rather than by whichever fragment arrived last.
+  const totalCost = estimateCostUSD(model, total, speed)
+  if (totalCost === null) return
+  const previousCost = previous ? estimateCostUSD(model, previous, speed) : 0
+  aggregate.costUSD += totalCost - (previousCost ?? 0)
 }
 
 /**
@@ -420,8 +457,9 @@ function accumulateAdvisorUsage(
     // key as the first line's Nth advisor rather than shifting by the number already claimed.
     const index = advisorIndex
     advisorIndex += 1
-    if (!claimUsageRecord(state, entry, `\0advisor:${index}`)) continue
-    accumulateUsage(state, date, record.model, record)
+    const increment = claimUsageRecord(state, entry, pricedTokens(record), `\0advisor:${index}`)
+    if (increment.isEmpty && increment.previous) continue
+    accumulateUsage(state, date, record.model, record.speed, increment)
   }
 }
 
@@ -499,13 +537,36 @@ function applyActivityEntry(state: ReducerState, entry: ReducerEntry): void {
   const model = entry.message?.model || 'unknown'
   if (!usage || model === SYNTHETIC_MODEL) return
   if (!isBillableUsageRecord(usageIdentity(entry))) return
-  // Every content-block line of this reply carries the same usage; bill only the first one.
-  if (!claimUsageRecord(state, entry)) return
-  accumulateUsage(state, timestamp.date, model, usage)
+  // Every content-block line of this reply carries a usage object; bill each field's excess over
+  // what earlier lines of the same reply already reported.
+  const increment = claimUsageRecord(state, entry, pricedTokens(usage))
+  if (!(increment.isEmpty && increment.previous)) {
+    accumulateUsage(state, timestamp.date, model, usage.speed, increment)
+  }
   accumulateAdvisorUsage(state, entry, timestamp.date, usage)
 }
 
+export function resolveEntryMessageRole(
+  entry: { type?: string; message?: { role?: string } | null },
+): string | undefined {
+  const message = entry.message
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    return undefined
+  }
+  if (typeof message.role === 'string') {
+    const trimmedRole = message.role.trim()
+    if (trimmedRole.length > 0) {
+      return trimmedRole
+    }
+  }
+  if (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system') {
+    return entry.type
+  }
+  return undefined
+}
+
 function applyEntry(state: ReducerState, entry: ReducerEntry): void {
+  if (entry.entrypoint === 'claude-desktop-team-worker') state.isTeamWorker = true
   applyActivityEntry(state, entry)
   if (!state.hasCreatedAt && entry.timestamp) {
     state.createdAt = entry.timestamp
@@ -514,7 +575,7 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
 
   if (
     (entry.type === 'user' || entry.type === 'assistant') &&
-    entry.message?.role
+    resolveEntryMessageRole(entry)
   ) {
     state.messageCount += 1
     if (!entry.isMeta) {
@@ -527,6 +588,7 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
 
   const record = entry as Record<string, unknown>
   if (entry.type === 'session-meta') {
+    if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
     if (typeof record.workDir === 'string') {
       state.latestWorkDir = normalizeDriveRootPathForPlatform(record.workDir)
     }
@@ -542,12 +604,8 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     if (typeof record.runtimeModelId === 'string') {
       state.runtimeModelId = record.runtimeModelId
     }
-    if (
-      typeof record.effortLevel === 'string' &&
-      VALID_SESSION_EFFORT_LEVELS.has(record.effortLevel)
-    ) {
-      state.effortLevel = record.effortLevel
-    }
+    state.effortLevel = resolveSessionEffortLevel(record, state.effortLevel)
+    if (typeof record.openAIFastMode === 'boolean') state.openAIFastMode = record.openAIFastMode
   }
 
   if (typeof entry.cwd === 'string' && entry.cwd.trim()) {
@@ -589,9 +647,9 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     !state.firstUserTitle &&
     entry.type === 'user' &&
     !entry.isMeta &&
-    entry.message?.role === 'user'
+    resolveEntryMessageRole(entry) === 'user'
   ) {
-    state.firstUserTitle = extractTranscriptUserTitle(entry.message.content)
+    state.firstUserTitle = extractTranscriptUserTitle(entry.message?.content)
   }
 }
 
@@ -606,12 +664,15 @@ function summaryFromState(state: ReducerState): SessionListSummary {
     modifiedAt: state.semanticModifiedAt ?? state.fallbackModifiedAt,
     messageCount: state.messageCount,
     workDir: state.latestWorkDir || state.latestCwd || state.fallbackWorkDir,
+    agentProfile: state.agentProfile ?? 'standard',
     ...(state.permissionMode ? { permissionMode: state.permissionMode } : {}),
     ...(state.runtimeProviderId !== undefined
       ? { runtimeProviderId: state.runtimeProviderId }
       : {}),
     ...(state.runtimeModelId ? { runtimeModelId: state.runtimeModelId } : {}),
     ...(state.effortLevel ? { effortLevel: state.effortLevel } : {}),
+    ...(state.openAIFastMode !== undefined ? { openAIFastMode: state.openAIFastMode } : {}),
+    ...(state.isTeamWorker ? { isTeamWorker: true } : {}),
     ...(state.repository ? { repository: { ...state.repository } } : {}),
     ...(state.worktreeSession !== undefined
       ? {
@@ -756,6 +817,9 @@ export function reduceTranscriptWithLocators(
       malformedLineCount += 1
       continue
     }
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      options.validateRetainedMetadata?.(entry)
+    }
     applyEntry(state, entry)
     const locator = locatorFromEntry(entry, chunk, state, jsonlLine)
     if (locator) {
@@ -764,6 +828,19 @@ export function reduceTranscriptWithLocators(
     }
   }
 
+  // Antigravity ACP sessions persist wrapper transcripts without `message.usage` while
+  // Antigravity's native SQLite DBs hold authoritative token and session records. Exclude
+  // pure Antigravity ACP wrappers from Claude activity projections while keeping `summary`
+  // intact for the task sidebar.
+  const excludeAntigravityAcpActivity =
+    !state.activityIsSubagent &&
+    state.runtimeProviderId === 'antigravity-acp' &&
+    state.activityModels.size === 0
+  const hasValidActivity =
+    !excludeAntigravityAcpActivity &&
+    state.activityFirstTimestampValid &&
+    state.activityLastTimestampValid
+
   const projection: TranscriptProjection = {
     summary: summaryFromState(state),
     indexedBytes,
@@ -771,36 +848,28 @@ export function reduceTranscriptWithLocators(
     malformedLineCount,
     activity: {
       isSubagent: state.activityIsSubagent,
-      firstTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityFirstTimestamp
-        : null,
-      lastTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityLastTimestamp
-        : null,
-      activeDurationMs: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityActiveDurationMs
-        : 0,
-      messageCount: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityMessageCount
-        : 0,
-      startHour: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityStartHour
-        : null,
-      speculationTimeSavedMs: state.activitySpeculationTimeSavedMs,
-      shotCount: state.activityShotCount,
-      daily: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      firstTimestamp: hasValidActivity ? state.activityFirstTimestamp : null,
+      lastTimestamp: hasValidActivity ? state.activityLastTimestamp : null,
+      activeDurationMs: hasValidActivity ? state.activityActiveDurationMs : 0,
+      messageCount: hasValidActivity ? state.activityMessageCount : 0,
+      startHour: hasValidActivity ? state.activityStartHour : null,
+      speculationTimeSavedMs: excludeAntigravityAcpActivity
+        ? 0
+        : state.activitySpeculationTimeSavedMs,
+      shotCount: excludeAntigravityAcpActivity ? null : state.activityShotCount,
+      daily: hasValidActivity
         ? [...state.activityDaily.values()].sort((left, right) =>
             left.date.localeCompare(right.date))
         : [],
-      models: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      models: hasValidActivity
         ? [...state.activityModels.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.model.localeCompare(right.model))
         : [],
-      tools: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      tools: hasValidActivity
         ? [...state.activityTools.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],
-      skills: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      skills: hasValidActivity
         ? [...state.activitySkills.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],

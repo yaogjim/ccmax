@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
-import { Settings } from '../pages/Settings'
+import { DesktopSettings as Settings } from '../pages/Settings'
 import { usePluginStore } from '../stores/pluginStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -25,7 +25,7 @@ vi.mock('../stores/providerStore', () => ({
     activeId: null,
     presets: [],
     isLoading: false,
-    fetchProviders: vi.fn(),
+    fetchProviders: vi.fn().mockResolvedValue(undefined),
     deleteProvider: vi.fn(),
     activateProvider: vi.fn(),
     activateOfficial: vi.fn(),
@@ -243,8 +243,10 @@ describe('Settings > Plugins tab', () => {
     render(<Settings />)
     switchToPluginsTab()
 
-    expect(screen.getByText('Browse installed plugins')).toBeInTheDocument()
-    expect(screen.getByText('Plugin Manager')).toBeInTheDocument()
+    // The settings page head names the page; the list opens on its numbers
+    // instead of repeating a second title block under it.
+    expect(screen.queryByText('Browse installed plugins')).not.toBeInTheDocument()
+    expect(screen.getByText('Total plugins')).toBeInTheDocument()
     expect(screen.getAllByText('Needs attention').length).toBeGreaterThan(0)
     expect(screen.getByText('github')).toBeInTheDocument()
     expect(screen.getByText('Python language tooling')).toBeInTheDocument()

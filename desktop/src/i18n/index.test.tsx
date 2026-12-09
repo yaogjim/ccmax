@@ -47,6 +47,12 @@ describe('useTranslation', () => {
     expect(translate('kr', 'session.timeMinutes', { n: 5 })).toBe('5분 전')
   })
 
+  it('names the delegation backup file in every locale without relying on English fallback', () => {
+    for (const [name, locale] of Object.entries(locales)) {
+      expect(locale['delegation.stateReset'], name).toContain('{backup}')
+    }
+  })
+
   it('localizes pet validation and agent failures in every registered locale', () => {
     for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
       expect(translate(locale, 'settings.pets.createError.imageDimensions')).not.toBe(
@@ -116,15 +122,59 @@ describe('useTranslation', () => {
     }
   })
 
-  // Index building/ready/off went silent: the sidebar no longer tells anyone
-  // that history is being indexed. Keeping the strings around invites a future
-  // change to wire them back into the UI, so they must stay deleted.
+  // No index state is surfaced: building/ready/off were already silent, and the
+  // degraded fallback only swaps which source the list is read from, so it no
+  // longer earns a sidebar row either. Keeping the strings around invites a
+  // future change to wire them back into the UI, so they must stay deleted.
   it('carries no key for the silent index states', () => {
     for (const [name, locale] of Object.entries(locales)) {
-      const resurrected = Object.keys(locale).filter(
-        key => key.startsWith('sidebar.index') && key !== 'sidebar.indexDegraded',
-      )
+      const resurrected = Object.keys(locale).filter(key => key.startsWith('sidebar.index'))
       expect(resurrected, `${name} still defines silent index-status keys`).toEqual([])
+    }
+  })
+
+  // The context popover dropped the "new tokens / API time / subagents excluded"
+  // caption. Those numbers duplicate the speed and cost rows above them, and a
+  // wholesale locale restore would put the caption back without a key-count check
+  // noticing.
+  it('carries no key for the removed context-usage caption', () => {
+    for (const [name, locale] of Object.entries(locales)) {
+      const resurrected = Object.keys(locale).filter(key =>
+        key === 'contextIndicator.sessionTotalTokens'
+        || key === 'contextIndicator.sessionApiDuration'
+        || key === 'contextIndicator.sessionScopeNote',
+      )
+      expect(resurrected, `${name} still defines the removed context-usage caption`).toEqual([])
+    }
+  })
+
+  it('uses 操作电脑 / 操作電腦 consistently for Computer Use across Chinese locales', () => {
+    expect(translate('zh', 'settings.tab.computerUse')).toBe('操作电脑')
+    expect(translate('zh', 'settings.computerUse.title')).toBe('操作电脑')
+    expect(translate('zh', 'settings.computerUse.controlTitle')).toBe('操作电脑')
+    expect(translate('zh', 'settings.computerUse.enableRiskTitle')).toBe('开启操作电脑？')
+    expect(translate('zh', 'settings.providers.antigravity.openComputerUseSettings')).toBe('前往操作电脑设置')
+    expect(translate('zh', 'settings.browserUse.divisionNotice')).toContain('操作电脑')
+
+    expect(translate('zh-TW', 'settings.tab.computerUse')).toBe('操作電腦')
+    expect(translate('zh-TW', 'settings.computerUse.title')).toBe('操作電腦')
+    expect(translate('zh-TW', 'settings.computerUse.controlTitle')).toBe('操作電腦')
+    expect(translate('zh-TW', 'settings.computerUse.enableRiskTitle')).toBe('開啟操作電腦？')
+    expect(translate('zh-TW', 'settings.providers.antigravity.openComputerUseSettings')).toBe('前往操作電腦設定')
+    expect(translate('zh-TW', 'settings.browserUse.divisionNotice')).toContain('操作電腦')
+  })
+
+  it('localizes sidebar conversation pinning labels in every registered locale', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      for (const key of [
+        'sidebar.pinSession',
+        'sidebar.unpinSession',
+        'sidebar.pinnedSessions',
+        'sidebar.pinSessionFailed',
+        'sidebar.taskGroup.pinned',
+      ] as const) {
+        expect(translate(locale, key), `${locale} is missing ${key}`).not.toBe(key)
+      }
     }
   })
 })

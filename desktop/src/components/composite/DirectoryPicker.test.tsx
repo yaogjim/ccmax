@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 
@@ -18,15 +19,25 @@ import { DirectoryPicker } from './DirectoryPicker'
 import { sessionsApi } from '../../api/sessions'
 import { filesystemApi } from '../../api/filesystem'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import {
+  captureProjectDisplayNameHydrationRevision,
+  hydrateProjectDisplayNames,
+} from '../../stores/projectDisplayNameStore'
 
 describe('DirectoryPicker', () => {
   let originalInnerWidth: number
 
   beforeEach(() => {
     originalInnerWidth = window.innerWidth
+    act(() => {
+      hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
+    })
   })
 
   afterEach(() => {
+    act(() => {
+      hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
+    })
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth })
     Reflect.deleteProperty(window, 'desktopHost')
     vi.restoreAllMocks()
@@ -42,6 +53,56 @@ describe('DirectoryPicker', () => {
 
     expect(screen.getByRole('button')).toHaveTextContent('checkout')
     expect(screen.getByRole('button')).not.toHaveTextContent('desktop-feature-rail-12345678')
+  })
+
+  it('reactively updates an exact selected path to its custom display name while retaining its raw path tooltip', () => {
+    const projectPath = '/workspace/project'
+    render(<DirectoryPicker value={projectPath} onChange={vi.fn()} />)
+
+    const trigger = screen.getByRole('button')
+    expect(trigger).toHaveTextContent('project')
+
+    act(() => {
+      hydrateProjectDisplayNames(
+        { [projectPath]: 'Custom project' },
+        captureProjectDisplayNameHydrationRevision(),
+      )
+    })
+
+    expect(trigger).toHaveTextContent('Custom project')
+    expect(trigger).toHaveAttribute('title', projectPath)
+  })
+
+  it('uses a custom display name for an exact recent project while selecting its real path', async () => {
+    const projectPath = '/workspace/project'
+    vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({
+      projects: [{
+        projectPath,
+        realPath: projectPath,
+        projectName: 'project',
+        repoName: 'NanmiCoder/OpenCutSkill',
+        branch: 'main',
+        isGit: true,
+        modifiedAt: '2026-05-07T00:00:00.000Z',
+        sessionCount: 1,
+      }],
+    })
+    const onChange = vi.fn()
+
+    render(<DirectoryPicker value="" onChange={onChange} />)
+
+    fireEvent.click(screen.getByRole('button'))
+    await screen.findByText('NanmiCoder/OpenCutSkill')
+    act(() => {
+      hydrateProjectDisplayNames(
+        { [projectPath]: 'Custom project' },
+        captureProjectDisplayNameHydrationRevision(),
+      )
+    })
+    const label = await screen.findByText('Custom project')
+    fireEvent.click(label.closest('button')!)
+
+    expect(onChange).toHaveBeenCalledWith(projectPath)
   })
 
   it('does not duplicate the branch in the selected project chip', async () => {
@@ -83,11 +144,12 @@ describe('DirectoryPicker', () => {
 
     const trigger = screen.getByRole('button')
     expect(trigger).toHaveTextContent('project')
-    // The workbar trigger shares the launch row's outlined-pill recipe (see
-    // RepositoryLaunchControls.workbarButtonClassName): the directory, branch
-    // and worktree chips sit on one row and must read as one family.
-    expect(trigger.className).toContain('rounded-[var(--radius-lg)]')
-    expect(trigger.className).toContain('border-[var(--color-border)]')
+    // The workbar trigger is a form field in ProjectEditorModal, where it stands
+    // in for a secondary button: the same h-9 V6C raised-glass 9px block, with
+    // the glass hairline the secondary `Button` uses.
+    expect(trigger.className).toContain('rounded-[var(--radius-control)]')
+    expect(trigger.className).toContain('border-[var(--color-surface-glass-border)]')
+    expect(trigger.className).toContain('v6c-raised')
     expect(trigger.className).not.toContain('rounded-full')
   })
 
@@ -154,6 +216,32 @@ describe('DirectoryPicker', () => {
 
     const menu = await screen.findByTestId('directory-picker-menu')
     expect(menu).toHaveStyle({ left: '612px', width: '400px' })
+  })
+
+  it('caps the menu at the room left below the trigger in a short window', async () => {
+    const originalInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 620 })
+    vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({ projects: [] })
+
+    try {
+      render(<DirectoryPicker value="/workspace/project" onChange={vi.fn()} />)
+
+      const trigger = screen.getByRole('button')
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        x: 40, y: 260, top: 260, left: 40, right: 130, bottom: 290, width: 90, height: 30,
+        toJSON: () => ({}),
+      } as DOMRect)
+
+      fireEvent.click(trigger)
+
+      // 620 - 290 (trigger bottom) - 4 (gap) - 12 (viewport margin): more room
+      // below than above, yet less than the menu wants. It used to run off the
+      // bottom edge of a window this short.
+      const menu = await screen.findByTestId('directory-picker-menu')
+      expect(menu).toHaveStyle({ top: '294px', maxHeight: '314px' })
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight })
+    }
   })
 
   it('renders browse entries without nesting interactive buttons', async () => {

@@ -1,0 +1,432 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { handleSessionsApi } from '../api/sessions.js'
+import { SessionService } from '../services/sessionService.js'
+import type { IndexedSessionRow, LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
+import type { LocalIndexMode, LocalIndexStatus } from '../services/localIndex/types.js'
+import { sanitizePath } from '../../utils/sessionStoragePortable.js'
+
+let configDir: string
+let projectRoot: string
+let previousConfigDir: string | undefined
+const idFor = (n: number) => `${String(n).padStart(8, '0')}-bbbb-cccc-dddd-eeeeeeeeeeee`
+
+beforeEach(async () => {
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+  configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'project-history-'))
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  projectRoot = path.join(await fs.realpath(configDir), 'project')
+  await fs.mkdir(projectRoot, { recursive: true })
+})
+afterEach(async () => {
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+  await fs.rm(configDir, { recursive: true, force: true })
+})
+
+async function seed(n: number, options: { root?: string; workDir?: string; timestamp?: string } = {}): Promise<IndexedSessionRow> {
+  const root = options.root ?? projectRoot
+  const workDir = options.workDir ?? root
+  const projectPath = sanitizePath(workDir)
+  const transcriptPath = path.join(configDir, 'projects', projectPath, `${idFor(n)}.jsonl`)
+  const timestamp = options.timestamp ?? new Date(Date.UTC(2020, 0, 1, 0, 0, 1000 - n)).toISOString()
+  const worktreeSession = workDir !== root ? {
+    originalCwd: root, worktreePath: workDir, worktreeName: 'old', sessionId: idFor(n),
+  } : undefined
+  await fs.mkdir(path.dirname(transcriptPath), { recursive: true })
+  await fs.writeFile(transcriptPath, [
+    { type: 'session-meta', workDir, permissionMode: 'plan', runtimeProviderId: 'fixture', runtimeModelId: 'fixture-model' },
+    ...(worktreeSession ? [{ type: 'worktree-state', worktreeSession }] : []),
+    { type: 'user', timestamp, uuid: `message-${n}`, message: { role: 'user', content: `History ${n}` } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n')
+  return { transcriptPath, id: idFor(n), title: `History ${n}`, createdAt: timestamp, modifiedAt: timestamp, messageCount: 1, projectPath, workDir, worktreeSession, permissionMode: 'plan', runtimeProviderId: 'fixture', runtimeModelId: 'fixture-model' }
+}
+
+function gateway(rows: IndexedSessionRow[], mode: LocalIndexMode, state: LocalIndexStatus['state'] = 'ready'): LocalIndexGateway {
+  const status = { mode, state, discovered: rows.length, indexed: rows.length, degradedSources: 0, databaseBytes: 0, walBytes: 0, lastUpdatedAt: '2026-01-01T00:00:00.000Z', lastErrorCode: null }
+  return {
+    getMode: () => mode, getPublicStatus: () => status, isSessionScopeReady: () => state === 'ready',
+    start: async () => {}, stop: async () => {}, rebuild: async () => status,
+    listSessions: (options) => ({ sessions: rows.slice(options?.offset ?? 0, (options?.offset ?? 0) + (options?.limit ?? 50)), total: rows.length }),
+    findSessionFiles: (id) => rows.filter(row => row.id === id).map(row => ({ filePath: row.transcriptPath, projectDir: row.projectPath })),
+    getSession: (id) => rows.find(row => row.id === id) ?? null,
+  }
+}
+
+function request(params: Record<string, string>, method = 'GET') {
+  const url = new URL(`http://127.0.0.1/api/sessions/project-history?${new URLSearchParams(params)}`)
+  return handleSessionsApi(new Request(url, { method }), url, ['api', 'sessions', 'project-history'])
+}
+
+function sidebarRequest(params: Record<string, string>) {
+  const url = new URL(`http://127.0.0.1/api/sessions?${new URLSearchParams(params)}`)
+  return handleSessionsApi(new Request(url), url, ['api', 'sessions'])
+}
+
+describe('logical project session history', () => {
+  it('hydrates only a bounded preview for every logical project', async () => {
+    const anotherRoot = path.join(configDir, 'another-project')
+    const rows = await Promise.all([
+      seed(0),
+      seed(1),
+      seed(2),
+      seed(3, { root: anotherRoot }),
+      seed(4, { root: anotherRoot }),
+      seed(5, { root: anotherRoot }),
+    ])
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as { hydrateIndexedSession: (...args: unknown[]) => Promise<unknown> }
+    const hydrate = spyOn(internals, 'hydrateIndexedSession')
+    try {
+      const preview = await service.listProjectPreviews(2)
+
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(3), idFor(4),
+      ])
+      expect(preview.projects).toEqual([
+        { projectRoot, total: 3 },
+        { projectRoot: anotherRoot, total: 3 },
+      ])
+      expect(preview.total).toBe(6)
+      expect(hydrate).toHaveBeenCalledTimes(4)
+    } finally { hydrate.mockRestore() }
+  })
+
+  it('validates sidebar preview limits at the API boundary', async () => {
+    await seed(0)
+    const response = await sidebarRequest({ view: 'sidebar', perProjectLimit: '1' })
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      sessions: [expect.objectContaining({ id: idFor(0) })],
+      projects: [{ projectRoot, total: 1 }],
+      total: 1,
+    })
+    for (const params of [
+      { view: 'unknown' },
+      { view: 'sidebar', perProjectLimit: '0' },
+      { view: 'sidebar', perProjectLimit: '2junk' },
+    ]) expect((await sidebarRequest(params)).status).toBe(400)
+  })
+
+  it.each(['off', 'on', 'shadow'] as const)('groups root, external and removed worktree transcripts in %s mode', async (mode) => {
+    const rows = [
+      await seed(0),
+      await seed(1, { workDir: path.join(configDir, 'external-worktree') }),
+      await seed(2, { workDir: path.join(projectRoot, '.claude', 'worktrees', 'removed') }),
+      await seed(3, { root: path.join(configDir, 'another-project') }),
+    ]
+    const service = new SessionService(gateway(rows, mode))
+    const fullDetail = spyOn(service, 'getSession')
+    const internals = service as unknown as { readJsonlFile: (...args: unknown[]) => Promise<unknown>; hydrateIndexedSession: (...args: unknown[]) => Promise<unknown> }
+    const fullRead = spyOn(internals, 'readJsonlFile')
+    const hydrate = spyOn(internals, 'hydrateIndexedSession')
+    try {
+      const first = await service.listProjectHistory({ projectRoot, limit: 2 })
+      expect(first.sessions.map(session => session.id)).toEqual([idFor(0), idFor(1)])
+      expect(hydrate).toHaveBeenCalledTimes(2)
+      const second = await service.listProjectHistory({ projectRoot, limit: 2, cursor: first.nextCursor! })
+      expect(second.sessions.map(session => session.id)).toEqual([idFor(2)])
+      expect(second.sessions[0]).toMatchObject({ projectRoot, workspaceState: 'worktree_removed', runtimeModelId: 'fixture-model' })
+      expect(second.nextCursor).toBeNull()
+      expect(fullDetail).not.toHaveBeenCalled()
+      expect(fullRead).not.toHaveBeenCalled()
+    } finally { fullDetail.mockRestore(); fullRead.mockRestore(); hydrate.mockRestore() }
+  })
+
+  it('keeps snapshot ordering across insertions and reordering while omitting deleted rows', async () => {
+    const rows = await Promise.all([0, 1, 2, 3, 4].map(n => seed(n)))
+    const service = new SessionService(gateway(rows, 'off'))
+    const first = await service.listProjectHistory({ projectRoot, limit: 2 })
+    await seed(9, { timestamp: '2026-01-01T00:00:00.000Z' })
+    await fs.appendFile(rows[3]!.transcriptPath, `${JSON.stringify({ type: 'user', timestamp: '2026-02-01T00:00:00.000Z', message: { role: 'user', content: 'Updated' } })}\n`)
+    await service.deleteSession(idFor(2))
+    const second = await service.listProjectHistory({ projectRoot, limit: 2, cursor: first.nextCursor! })
+    expect(second.sessions.map(session => session.id)).toEqual([idFor(3), idFor(4)])
+    expect(second.nextCursor).toBeNull()
+  })
+
+  it('bounds work across a deleted snapshot tail and advances empty pages', async () => {
+    const rows = await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const service = new SessionService(gateway(rows, 'on'))
+    const first = await service.listProjectHistory({ projectRoot, limit: 1 })
+    await Promise.all(rows.slice(1, 6).map(row => fs.unlink(row.transcriptPath)))
+    const internals = service as unknown as { validateIndexedTranscriptPath: (...args: unknown[]) => Promise<unknown> }
+    const validate = spyOn(internals, 'validateIndexedTranscriptPath')
+    try {
+      const second = await service.listProjectHistory({ projectRoot, limit: 2, cursor: first.nextCursor! })
+      expect(second.sessions).toEqual([])
+      expect(second.nextCursor).not.toBeNull()
+      expect(validate).toHaveBeenCalledTimes(4)
+      const third = await service.listProjectHistory({ projectRoot, limit: 2, cursor: second.nextCursor! })
+      expect(third.sessions.map(session => session.id)).toEqual([idFor(6), idFor(7)])
+      expect(third.nextCursor).toBeNull()
+    } finally { validate.mockRestore() }
+  })
+
+  it('uses complete file metadata while the on index is degraded', async () => {
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const index = gateway(rows.slice(0, 1), 'on', 'degraded')
+    const readIndex = spyOn(index, 'listSessions')
+    try {
+      const page = await new SessionService(index).listProjectHistory({ projectRoot })
+      expect(page.sessions.map(session => session.id)).toEqual(rows.map(row => row.id))
+      expect(readIndex).not.toHaveBeenCalled()
+    } finally { readIndex.mockRestore() }
+  })
+
+  it('serves sidebar previews from a degraded index and reads only the failed transcripts from disk', async () => {
+    const rows = await Promise.all([0, 1, 2, 3].map(n => seed(n)))
+    // Row 1's index row is stale (its transcript was rewritten after its last
+    // successful projection); row 2 never reached the index.
+    const indexed = [rows[0]!, { ...rows[1]!, title: 'Stale 1', modifiedAt: '2030-01-01T00:00:00.000Z' }, rows[3]!]
+    const failedPaths = [rows[1]!.transcriptPath, rows[2]!.transcriptPath]
+    const index: LocalIndexGateway = {
+      ...gateway(indexed, 'on', 'degraded'),
+      getSourceScopedFailurePaths: () => failedPaths,
+    }
+    const service = new SessionService(index)
+    const readIndex = spyOn(index, 'listSessions')
+    const internals = service as unknown as { scanSessionListSummary: (filePath: string, ...args: unknown[]) => Promise<unknown> }
+    const scan = spyOn(internals, 'scanSessionListSummary')
+    try {
+      const preview = await service.listProjectPreviews(6)
+      expect(preview.sessions.map(session => [session.id, session.title])).toEqual(
+        rows.map((row, n) => [row.id, `History ${n}`]),
+      )
+      expect(preview.projects).toEqual([{ projectRoot, total: 4 }])
+      expect(readIndex).toHaveBeenCalled()
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual([...failedPaths].sort())
+    } finally { readIndex.mockRestore(); scan.mockRestore() }
+  })
+
+  it('keeps scanning files for a degraded index whose failure is not tied to one transcript', async () => {
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const index: LocalIndexGateway = {
+      ...gateway(rows.slice(0, 1), 'on', 'degraded'),
+      getSourceScopedFailurePaths: () => null,
+    }
+    const readIndex = spyOn(index, 'listSessions')
+    try {
+      const page = await new SessionService(index).listProjectHistory({ projectRoot })
+      expect(page.sessions.map(session => session.id)).toEqual(rows.map(row => row.id))
+      expect(readIndex).not.toHaveBeenCalled()
+    } finally { readIndex.mockRestore() }
+  })
+
+  it('keeps building project history on indexed rows instead of scanning every JSONL', async () => {
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const index = gateway(rows.slice(0, 1), 'on', 'building')
+    const service = new SessionService(index)
+    const internals = service as unknown as { scanSessionListSummary: (...args: unknown[]) => Promise<unknown> }
+    const scan = spyOn(internals, 'scanSessionListSummary')
+    try {
+      const page = await service.listProjectHistory({ projectRoot })
+      expect(page.sessions.map(session => session.id)).toEqual([rows[0]!.id])
+      expect(scan).not.toHaveBeenCalled()
+    } finally { scan.mockRestore() }
+  })
+
+  it('discards a catalog built across a metadata mutation from another service', async () => {
+    const rows = [await seed(0)]
+    const index = gateway(rows, 'off')
+    const reader = new SessionService(index)
+    const writer = new SessionService(index)
+    const internals = reader as unknown as { resolveProjectRootFromSessionMetadata: (...args: unknown[]) => Promise<string> }
+    let release!: () => void
+    let started!: () => void
+    const entered = new Promise<void>(resolve => { started = resolve })
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const root = spyOn(internals, 'resolveProjectRootFromSessionMetadata').mockImplementationOnce(async () => {
+      started()
+      await blocked
+      return projectRoot
+    })
+    try {
+      const pending = reader.listProjectHistory({ projectRoot })
+      await entered
+      await writer.renameSession(idFor(0), 'New authoritative title')
+      release()
+      const page = await pending
+      expect(page.sessions[0]?.title).toBe('New authoritative title')
+    } finally { release(); root.mockRestore() }
+  })
+
+  it('coalesces concurrent catalog scans and does not fully scan ready indexed transcripts', async () => {
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const index = gateway(rows, 'on')
+    const service = new SessionService(index)
+    const readIndex = spyOn(index, 'listSessions')
+    const internals = service as unknown as { scanSessionListSummary: (...args: unknown[]) => Promise<unknown> }
+    const scan = spyOn(internals, 'scanSessionListSummary')
+    try {
+      const [first, second] = await Promise.all([
+        service.listProjectHistory({ projectRoot, limit: 1 }),
+        service.listProjectHistory({ projectRoot, limit: 1 }),
+      ])
+      expect(first.sessions).toEqual(second.sessions)
+      expect(readIndex).toHaveBeenCalledTimes(1)
+      expect(scan).not.toHaveBeenCalled()
+    } finally { readIndex.mockRestore(); scan.mockRestore() }
+  })
+
+  it('skips a known recent prefix using activity time and ascending id ties', async () => {
+    const timestamp = '2020-01-01T00:00:00.000Z'
+    const rows = await Promise.all([0, 1, 2, 3].map(n => seed(n, { timestamp })))
+    await seed(1, { workDir: path.join(configDir, 'duplicate-old-worktree'), timestamp: '2019-01-01T00:00:00.000Z' })
+    const service = new SessionService(gateway(rows, 'off'))
+    const page = await service.listProjectHistory({ projectRoot, limit: 2, beforeModifiedAt: timestamp, beforeId: idFor(1) })
+    expect(page.sessions.map(session => session.id)).toEqual([idFor(2), idFor(3)])
+    expect(page.nextCursor).toBeNull()
+  })
+
+  it('rejects expired and cross-project cursors and returns an empty terminal page', async () => {
+    let now = 0
+    const rows = await Promise.all([0, 1].map(n => seed(n)))
+    const service = new SessionService(gateway(rows, 'off'), { now: () => now })
+    const first = await service.listProjectHistory({ projectRoot, limit: 1 })
+    await expect(service.listProjectHistory({ projectRoot: '/other', cursor: first.nextCursor! })).rejects.toMatchObject({ statusCode: 400 })
+    now = 300_001
+    await expect(service.listProjectHistory({ projectRoot, cursor: first.nextCursor! })).rejects.toMatchObject({ statusCode: 409 })
+    expect(await service.listProjectHistory({ projectRoot: '/empty' })).toEqual({ sessions: [], nextCursor: null })
+  })
+
+  it('evicts old snapshot cursors without truncating a newer project history', async () => {
+    const rows = await Promise.all([0, 1].map(n => seed(n)))
+    const service = new SessionService(gateway(rows, 'off'))
+    const first = await service.listProjectHistory({ projectRoot, limit: 1 })
+    let newest = first
+    for (let count = 0; count < 16; count += 1) newest = await service.listProjectHistory({ projectRoot, limit: 1 })
+    await expect(service.listProjectHistory({ projectRoot, cursor: first.nextCursor! })).rejects.toMatchObject({ statusCode: 409 })
+    expect((await service.listProjectHistory({ projectRoot, cursor: newest.nextCursor! })).sessions.map(session => session.id)).toEqual([idFor(1)])
+  })
+
+  it('clamps API pages, validates inputs and shares distinct-root resolution work', async () => {
+    await Promise.all(Array.from({ length: 102 }, (_, n) => seed(n)))
+    const result = await request({ projectRoot, limit: '1000' })
+    expect(result.status).toBe(200)
+    expect((await result.json()).sessions).toHaveLength(100)
+    for (const params of [
+      {}, { projectRoot: '' }, { projectRoot, limit: '-1' }, { projectRoot, limit: '2junk' },
+      { projectRoot, cursor: 'not-a-cursor' }, { projectRoot, beforeId: idFor(0) },
+    ]) expect((await request(params)).status).toBe(400)
+    expect((await request({ projectRoot }, 'POST')).status).toBe(405)
+    const service = new SessionService()
+    const internals = service as unknown as { resolveProjectRootFromSessionMetadata: (...args: unknown[]) => Promise<unknown> }
+    const roots = spyOn(internals, 'resolveProjectRootFromSessionMetadata')
+    try {
+      await service.listProjectHistory({ projectRoot, limit: 1 })
+      // One catalog root resolution, plus hydration of the single returned row.
+      expect(roots).toHaveBeenCalledTimes(2)
+      await service.listProjectHistory({ projectRoot, limit: 1 })
+      expect(roots).toHaveBeenCalledTimes(3)
+    } finally { roots.mockRestore() }
+  })
+})
+
+it('refreshes indexed history and resolves parent and child rows separately after project registration', async () => {
+  const child = path.join(projectRoot, 'projects', '输入法')
+  await fs.mkdir(path.join(projectRoot, '.git'), { recursive: true })
+  await fs.mkdir(child, { recursive: true })
+  const rows = [await seed(900), await seed(901, { root: child }), await seed(902, { root: child })]
+  for (const row of rows) row.repository = { requestedWorkDir: row.workDir!, repoRoot: projectRoot, branch: 'fixture', worktree: false, baseRef: 'main' }
+  const service = new SessionService(gateway(rows, 'on'))
+  expect((await service.listProjectHistory({ projectRoot })).sessions).toHaveLength(3)
+  const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+  await new DesktopUiPreferencesService().updateProjectDirectories({ workDir: child, additionalDirectories: [], createProject: true })
+  expect((await service.listProjectHistory({ projectRoot })).sessions.map(session => session.id)).toEqual([idFor(900)])
+  expect((await service.listProjectHistory({ projectRoot: child })).sessions.map(session => session.id)).toEqual([idFor(901), idFor(902)])
+  expect((await service.listProjectPreviews()).projects).toEqual([{ projectRoot, total: 1 }, { projectRoot: child, total: 2 }])
+})
+
+describe('pinned session preview hydration', () => {
+  it('always hydrates non-archived pinned sessions older than perProjectLimit without duplicating recent ones or including archived pins', async () => {
+    const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    const prefs = new DesktopUiPreferencesService()
+    // Pin #1 (inside top-2), #3 (inside limit*2 fallback tail but past limit),
+    // #8 (far past limit*2), and #9 (pinned + archived).
+    await prefs.updateSidebarPreferences({
+      pinnedSessions: [idFor(8), idFor(3), idFor(1), idFor(9)],
+    })
+    writeSessionArchive(configDir, idFor(9), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as { hydrateIndexedSession: (...args: unknown[]) => Promise<unknown> }
+    const hydrate = spyOn(internals, 'hydrateIndexedSession')
+    try {
+      const preview = await service.listProjectPreviews(2)
+      // Pinned rows do not consume the per-project unpinned preview budget:
+      // unpinned top-2 are #0 and #2, plus non-archived pinned #1, #3, #8.
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(2), idFor(3), idFor(8),
+      ])
+      expect(preview.projects).toEqual([
+        { projectRoot, total: 9, archivedTotal: 1 },
+      ])
+      expect(preview.total).toBe(9)
+      expect(hydrate).toHaveBeenCalledTimes(5)
+
+      // Updating pinnedSessions invalidates immediately on the next preview call without rebuilding catalog.
+      await prefs.updateSidebarPreferences({
+        pinnedSessions: [idFor(7)],
+      })
+      const updated = await service.listProjectPreviews(2)
+      expect(updated.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+
+  it('keeps perProjectLimit unpinned sessions hydrated even when all newest sessions in a project are pinned', async () => {
+    const rows = await Promise.all(Array.from({ length: 14 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    await new DesktopUiPreferencesService().updateSidebarPreferences({
+      pinnedSessions: [idFor(0), idFor(1), idFor(2), idFor(3), idFor(4), idFor(5)],
+    })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const preview = await service.listProjectPreviews(6)
+
+    // 6 pinned (#0..#5) + 6 newest unpinned (#6..#11), never starving the project list.
+    expect(preview.sessions.map(session => session.id)).toEqual(
+      Array.from({ length: 12 }, (_, n) => idFor(n)),
+    )
+    expect(preview.projects).toEqual([{ projectRoot, total: 14 }])
+    expect(preview.total).toBe(14)
+  })
+
+  it('retries preview hydration when pinned sessions change mid-flight', async () => {
+    const rows = await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const prefs = new DesktopUiPreferencesService()
+    await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(6)] })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as {
+      hydrateIndexedSession: (row: IndexedSessionRow, ...args: unknown[]) => Promise<unknown>
+    }
+    const original = internals.hydrateIndexedSession.bind(service)
+    let mutated = false
+    const hydrate = spyOn(internals, 'hydrateIndexedSession').mockImplementation(async (row, ...rest) => {
+      if (!mutated && row.id === idFor(6)) {
+        mutated = true
+        await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(7)] })
+      }
+      return original(row, ...rest)
+    })
+    try {
+      const preview = await service.listProjectPreviews(2)
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+})

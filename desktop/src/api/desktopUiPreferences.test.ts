@@ -4,6 +4,7 @@ import { desktopUiPreferencesApi, getProfileAvatarUrl } from './desktopUiPrefere
 
 const preferences = {
   schemaVersion: 3,
+  projectDisplayNames: {},
   profile: {
     displayName: 'cc-haha',
     subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -35,6 +36,50 @@ describe('desktopUiPreferencesApi', () => {
     vi.restoreAllMocks()
   })
 
+  it('saves server-owned directory configuration and encodes space, Unicode and Windows paths when reloading', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const project = { projectKey: 'C:\\代码 space', mainDirectory: 'C:\\代码 space', additionalDirectories: ['C:\\数据 files'] }
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(project), { status: 200 }))
+    await expect(desktopUiPreferencesApi.updateProjectDirectories(project.mainDirectory, project.additionalDirectories)).resolves.toEqual(project)
+    await expect(desktopUiPreferencesApi.getProjectDirectories(project.mainDirectory)).resolves.toEqual(project)
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:49237/api/desktop-ui/preferences/project-directories', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ workDir: project.mainDirectory, additionalDirectories: project.additionalDirectories }) }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, `http://127.0.0.1:49237/api/desktop-ui/preferences/project-directories?workDir=${encodeURIComponent(project.mainDirectory)}`, expect.objectContaining({ method: 'GET' }))
+  })
+
+  it('registers an explicitly created project without changing ordinary directory updates', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }))
+    await desktopUiPreferencesApi.updateProjectDirectories('D:\\Github\\obsidian\\projects\\输入法', [], { createProject: true })
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:49237/api/desktop-ui/preferences/project-directories',
+      expect.objectContaining({ body: JSON.stringify({ workDir: 'D:\\Github\\obsidian\\projects\\输入法', additionalDirectories: [], createProject: true }) }),
+    )
+  })
+
+  it('previews directory configuration for a new independent project without registering it', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }))
+    await desktopUiPreferencesApi.getProjectDirectories('/workspace/parent/child', { createProject: true })
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:49237/api/desktop-ui/preferences/project-directories?workDir=%2Fworkspace%2Fparent%2Fchild&createProject=true',
+      expect.objectContaining({ method: 'GET' }),
+    )
+  })
+
+  it('loads only the shareable profile through its read-only endpoint', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const profile = { displayName: 'Ada', subtitle: 'My activity', avatarDataUrl: null }
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({ profile }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    await expect(desktopUiPreferencesApi.getProfile()).resolves.toEqual({ profile })
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:49237/api/desktop-ui/preferences/profile',
+      expect.objectContaining({ method: 'GET' }),
+    )
+  })
+
   it('sends only the requested pet preference fields through the pet endpoint', async () => {
     setBaseUrl('http://127.0.0.1:49237')
     const fetchMock = vi.spyOn(globalThis, 'fetch')
@@ -54,6 +99,62 @@ describe('desktopUiPreferencesApi', () => {
       expect.objectContaining({
         method: 'PUT',
         body: JSON.stringify(pet),
+      }),
+    )
+  })
+
+  it('updates project display names and sends null to reset one', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ok: true,
+        projectKey: '/workspace/apps/../project',
+        displayName: 'Project alias',
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ok: true,
+        projectKey: '/workspace/apps/../project',
+        displayName: null,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+
+    await expect(desktopUiPreferencesApi.updateProjectDisplayName(
+      '/workspace/apps/../project',
+      'Project alias',
+    )).resolves.toEqual({
+      ok: true,
+      projectKey: '/workspace/apps/../project',
+      displayName: 'Project alias',
+    })
+    await expect(desktopUiPreferencesApi.updateProjectDisplayName(
+      '/workspace/apps/../project',
+      null,
+    )).resolves.toEqual({
+      ok: true,
+      projectKey: '/workspace/apps/../project',
+      displayName: null,
+    })
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:49237/api/desktop-ui/preferences/project-display-name',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ projectKey: '/workspace/apps/../project', displayName: 'Project alias' }),
+      }),
+    )
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:49237/api/desktop-ui/preferences/project-display-name',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ projectKey: '/workspace/apps/../project', displayName: null }),
       }),
     )
   })

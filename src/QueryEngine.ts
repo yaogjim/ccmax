@@ -1,9 +1,13 @@
+import { consumeSessionMessage, isPendingSessionMessage, getPendingScheduledTask } from './utils/sessionMessageInbox.js'
 import { feature } from 'bun:bundle'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { randomUUID } from 'crypto'
 import last from 'lodash-es/last.js'
 import {
+  addToTotalGenerationDuration,
+  getMainLoopModelOverride,
   getSessionId,
+  getMainThreadAgentType,
   isSessionPersistenceDisabled,
 } from 'src/bootstrap/state.js'
 import { isGoalLocalCommandOutputContent } from './goals/goalState.js'
@@ -20,7 +24,7 @@ import type { NonNullableUsage } from 'src/services/api/logging.js'
 import { EMPTY_USAGE } from 'src/services/api/logging.js'
 import stripAnsi from 'strip-ansi'
 import type { Command } from './commands.js'
-import { getSlashCommandToolSkills } from './commands.js'
+import { findCommand, getSlashCommandToolSkills } from './commands.js'
 import {
   COMMAND_NAME_TAG,
   LOCAL_COMMAND_STDERR_TAG,
@@ -35,17 +39,27 @@ import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import { loadMemoryPrompt } from './memdir/memdir.js'
 import { hasAutoMemPathOverride } from './memdir/paths.js'
 import { query } from './query.js'
-import { categorizeRetryableAPIError } from './services/api/errors.js'
+import { categorizeRetryableAPIError, getRetryableAPIErrorDiagnostics } from './services/api/errors.js'
 import type { MCPServerConnection } from './services/mcp/types.js'
+import { getComputerUsePrompt } from './skills/bundled/computerUse.js'
 import type { AppState } from './state/AppState.js'
-import { type Tools, type ToolUseContext, toolMatchesName } from './Tool.js'
+import {
+  type SDKStatusDetail,
+  type Tools,
+  type ToolUseContext,
+  toolMatchesName,
+} from './Tool.js'
 import type { AgentDefinition } from './tools/AgentTool/loadAgentsDir.js'
+import { ASK_USER_QUESTION_TOOL_NAME } from './tools/AskUserQuestionTool/prompt.js'
 import { SYNTHETIC_OUTPUT_TOOL_NAME } from './tools/SyntheticOutputTool/SyntheticOutputTool.js'
-import type { Message } from './types/message.js'
+import type { Message, MessageOrigin } from './types/message.js'
 import type { OrphanedPermission } from './types/textInputTypes.js'
 import { createAbortController } from './utils/abortController.js'
 import type { AttributionState } from './utils/commitAttribution.js'
+import { isComputerUseMCPServer, isComputerUseRuntimeTool } from './utils/computerUse/common.js'
 import { getGlobalConfig } from './utils/config.js'
+import { createAssistantMessage, createUserMessage, formatCommandInputTags } from './utils/messages.js'
+import { parseSlashCommand } from './utils/slashCommandParsing.js'
 import { getCwd } from './utils/cwd.js'
 import { isBareMode, isEnvTruthy } from './utils/envUtils.js'
 import { getFastModeState } from './utils/fastMode.js'
@@ -53,6 +67,8 @@ import {
   type FileHistoryState,
   fileHistoryEnabled,
   fileHistoryMakeSnapshot,
+  fileHistoryCompleteSnapshot,
+  withFileHistoryCompletion,
 } from './utils/fileHistory.js'
 import {
   cloneFileStateCache,
@@ -60,7 +76,7 @@ import {
 } from './utils/fileStateCache.js'
 import { headlessProfilerCheckpoint } from './utils/headlessProfiler.js'
 import { registerStructuredOutputEnforcement } from './utils/hooks/hookHelpers.js'
-import { getInMemoryErrors } from './utils/log.js'
+import { getInMemoryErrors, logError } from './utils/log.js'
 import { countToolCalls, SYNTHETIC_MESSAGES } from './utils/messages.js'
 import {
   getMainLoopModel,
@@ -74,6 +90,7 @@ import {
 } from './utils/processUserInput/processUserInput.js'
 import { fetchSystemPromptParts } from './utils/queryContext.js'
 import { setCwd } from './utils/Shell.js'
+import { getCurrentWorktreeSession } from './utils/worktree.js'
 import {
   flushSessionStorage,
   recordTranscript,
@@ -155,9 +172,10 @@ export type QueryEngineConfig = {
   /** Handler for URL elicitations triggered by MCP tool -32042 errors. */
   handleElicitation?: ToolUseContext['handleElicitation']
   includePartialMessages?: boolean
-  setSDKStatus?: (status: SDKStatus) => void
+  setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
   abortController?: AbortController
   orphanedPermission?: OrphanedPermission
+  requiredComputerUse?: { unavailableMessage: string }
   /**
    * Snip-boundary handler: receives each yielded system message plus the
    * current mutableMessages store. Returns undefined if the message is not a
@@ -184,12 +202,21 @@ export type QueryEngineConfig = {
  * turn within the same conversation. State (messages, file cache, usage, etc.)
  * persists across turns.
  */
+type WorkerPresetState = { runtime?: Awaited<ReturnType<typeof import('./utils/swarm/teamWorkerPreset.js')['prepareTeamWorkerPreset']>>; activated: boolean }
+// ask() creates an engine per turn; SDK state accessors live for the worker session.
+const workerPresetSessions = new WeakMap<QueryEngineConfig['getAppState'], WorkerPresetState>()
+
 export class QueryEngine {
   private config: QueryEngineConfig
   private mutableMessages: Message[]
   private abortController: AbortController
   private permissionDenials: SDKPermissionDenial[]
   private totalUsage: NonNullableUsage
+  // Generation timing for this turn, summed over every API request it made. `decodeMs`
+  // excludes prefill and tool execution, so it is the denominator a tokens/sec reading
+  // needs; `ttftMs` is kept for the request-to-first-token wait it deliberately omits.
+  private totalDecodeMs = 0
+  private totalTtftMs = 0
   private hasHandledOrphanedPermission = false
   private readFileState: FileStateCache
   // Turn-scoped skill discovery tracking (feeds was_discovered on
@@ -211,13 +238,13 @@ export class QueryEngine {
 
   async *submitMessage(
     prompt: string | ContentBlockParam[],
-    options?: { uuid?: string; isMeta?: boolean },
+    options?: { uuid?: string; isMeta?: boolean; origin?: MessageOrigin },
   ): AsyncGenerator<SDKMessage, void, unknown> {
     const {
       cwd,
-      commands,
-      tools,
-      mcpClients,
+      commands: baseCommands,
+      tools: baseTools,
+      mcpClients: baseMcpClients,
       verbose = false,
       thinkingConfig,
       maxTurns,
@@ -236,12 +263,81 @@ export class QueryEngine {
       agents = [],
       setSDKStatus,
       orphanedPermission,
+      requiredComputerUse,
     } = this.config
 
-    this.discoveredSkillNames.clear()
     setCwd(cwd)
+    const selectedWorkerAgent = process.env.CC_HAHA_TEAM_WORKER === '1'
+      ? agents.find(agent => agent.agentType === (getMainThreadAgentType() ?? getAppState().agent))
+      : undefined
+    const workerAgent = selectedWorkerAgent ? { ...selectedWorkerAgent, agentType: process.env.CC_HAHA_TEAM_WORKER_PRESET_TYPE || selectedWorkerAgent.agentType, source: (process.env.CC_HAHA_TEAM_WORKER_PRESET_SOURCE || selectedWorkerAgent.source) as AgentDefinition['source'] } : undefined
+    if (process.env.CC_HAHA_TEAM_WORKER === '1' && !workerAgent) throw new Error('Approved team worker preset is unavailable')
+    let workerPreset = workerPresetSessions.get(getAppState)
+    if (workerAgent && !workerPreset) {
+      workerPreset = { activated: false }
+      workerPresetSessions.set(getAppState, workerPreset)
+    }
+    if (workerAgent && workerPreset && !workerPreset.runtime) {
+      const { prepareTeamWorkerPreset } = await import('./utils/swarm/teamWorkerPreset.js')
+      workerPreset.runtime = await prepareTeamWorkerPreset(workerAgent, baseTools, baseMcpClients)
+    }
+    const availableTools = workerPreset?.runtime?.tools ?? baseTools
+    const availableClients = workerPreset?.runtime?.clients ?? baseMcpClients
+    const tools = requiredComputerUse
+      ? availableTools.filter(tool => isComputerUseRuntimeTool(tool)
+        || toolMatchesName(tool, ASK_USER_QUESTION_TOOL_NAME)
+        || toolMatchesName(tool, SYNTHETIC_OUTPUT_TOOL_NAME))
+      : availableTools
+    const mcpClients = requiredComputerUse
+      ? availableClients.filter(client => isComputerUseMCPServer(client.name))
+      : availableClients
+    const commands = requiredComputerUse
+      ? baseCommands.filter(command => command.name === 'computer-use' && command.type === 'prompt' && command.source === 'bundled')
+      : baseCommands
+
+    this.discoveredSkillNames.clear()
     const persistSession = !isSessionPersistenceDisabled()
     const startTime = Date.now()
+
+    // A reset-only tool is not a usable desktop action. Stop before hooks,
+    // skill expansion or model sampling when the requested method is absent.
+    if (requiredComputerUse && !tools.some(tool => isComputerUseRuntimeTool(tool) && !tool.name.endsWith('__js_reset'))) {
+      const user = createUserMessage({ content: prompt, uuid: options?.uuid, permissionMode: getAppState().toolPermissionContext.mode })
+      const assistant = createAssistantMessage({ content: requiredComputerUse.unavailableMessage })
+      this.mutableMessages.push(user, assistant)
+      if (persistSession) {
+        await recordTranscript(this.mutableMessages)
+        await flushSessionStorage()
+      }
+      if (replayUserMessages) {
+        yield {
+          type: 'user',
+          message: user.message,
+          uuid: user.uuid,
+          timestamp: user.timestamp,
+          session_id: getSessionId(),
+          parent_tool_use_id: null,
+          isReplay: true,
+        }
+      }
+      yield {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        duration_ms: Date.now() - startTime,
+        duration_api_ms: 0,
+        num_turns: 0,
+        stop_reason: null,
+        session_id: getSessionId(),
+        total_cost_usd: 0,
+        usage: EMPTY_USAGE,
+        modelUsage: {},
+        permission_denials: [],
+        errors: [requiredComputerUse.unavailableMessage],
+        uuid: randomUUID(),
+      }
+      return
+    }
 
     // Wrap canUseTool to track permission denials
     const wrappedCanUseTool: CanUseToolFn = async (
@@ -274,6 +370,7 @@ export class QueryEngine {
     }
 
     const initialAppState = getAppState()
+    const initialModelOverride = getMainLoopModelOverride()
     const initialMainLoopModel = userSpecifiedModel
       ? parseUserSpecifiedModel(userSpecifiedModel)
       : getMainLoopModel()
@@ -310,6 +407,8 @@ export class QueryEngine {
       ),
     }
 
+    if (workerAgent && process.env.CC_HAHA_TEAM_WORKER_OMIT_CLAUDE_MD === '1') delete userContext.claudeMd
+
     // When an SDK caller provides a custom system prompt AND has set
     // CLAUDE_COWORK_MEMORY_PATH_OVERRIDE, inject the memory-mechanics prompt.
     // The env var is an explicit opt-in signal — the caller has wired up
@@ -325,6 +424,10 @@ export class QueryEngine {
       ...(customPrompt !== undefined ? [customPrompt] : defaultSystemPrompt),
       ...(memoryMechanicsPrompt ? [memoryMechanicsPrompt] : []),
       ...(appendSystemPrompt ? [appendSystemPrompt] : []),
+      ...(requiredComputerUse ? [
+        getComputerUsePrompt(process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'win32' : 'linux'),
+        'The user explicitly requested Computer Use for this turn. Use the native desktop tools for desktop actions. If they cannot complete an action, explain the limitation before changing methods.',
+      ] : []),
     ])
 
     // Register function hook for structured output enforcement
@@ -397,6 +500,12 @@ export class QueryEngine {
       setSDKStatus,
     }
 
+    if (workerAgent && workerPreset && !workerPreset.activated) {
+      const { activateTeamWorkerPreset } = await import('./utils/swarm/teamWorkerPreset.js')
+      this.mutableMessages.push(...await activateTeamWorkerPreset(workerAgent, processUserInputContext))
+      workerPreset.activated = true
+    }
+
     // Handle orphaned permission (only once per engine lifetime)
     if (orphanedPermission && !this.hasHandledOrphanedPermission) {
       this.hasHandledOrphanedPermission = true
@@ -408,6 +517,28 @@ export class QueryEngine {
       )) {
         yield message
       }
+    }
+
+    // A local command may perform asynchronous work inside processUserInput
+    // (notably /compact). Acknowledge dispatch first so a replacement after
+    // Stop can forward progress as well as the eventual completion. Peer
+    // messages explicitly skip slash interpretation and must never ack this way.
+    const lastInputBlock = typeof prompt === 'string' ? null : prompt.at(-1)
+    const commandInput = typeof prompt === 'string'
+      ? prompt
+      : lastInputBlock?.type === 'text' ? lastInputBlock.text : null
+    const parsedCommand = commandInput?.startsWith('/') ? parseSlashCommand(commandInput) : null
+    const localCommand = parsedCommand && !isPendingSessionMessage(options?.uuid)
+      ? findCommand(parsedCommand.commandName, commands)
+      : undefined
+    if (parsedCommand && localCommand?.type === 'local' && !localCommand.isSensitive) {
+      yield {
+        type: 'system',
+        subtype: 'local_command',
+        content: formatCommandInputTags(parsedCommand.commandName, parsedCommand.args),
+        uuid: options?.uuid ?? randomUUID(),
+        session_id: getSessionId(),
+      } as SDKMessage
     }
 
     const {
@@ -427,8 +558,32 @@ export class QueryEngine {
       messages: this.mutableMessages,
       uuid: options?.uuid,
       isMeta: options?.isMeta,
+      skipSlashCommands: isPendingSessionMessage(options?.uuid),
+      skipAttachments: isPendingSessionMessage(options?.uuid),
       querySource: 'sdk',
     })
+
+    const isSessionMessage = isPendingSessionMessage(options?.uuid)
+    const scheduledTask = getPendingScheduledTask(options?.uuid)
+    // A prompt that is not the human's own input (a task notification starting
+    // its own turn, a channel message) keeps its origin on the messages it
+    // produces, as handlePromptSubmit does for the REPL. Without it the turn
+    // reads as the user's: a lean session would take a `/skill` the model wrote
+    // into a notification for the user's explicit selection.
+    const origin: MessageOrigin | undefined = isSessionMessage
+      ? { kind: 'channel', server: scheduledTask ? 'scheduled-task' : 'session-collaboration' }
+      : options?.origin
+    if (origin) {
+      for (const message of messagesFromUserInput) {
+        if (message.type === 'user') {
+          message.origin = origin
+          if (scheduledTask) {
+            message.scheduledTask = scheduledTask
+            message.isMeta = false
+          }
+        }
+      }
+    }
 
     // Push new messages, including user input and any attachments
     this.mutableMessages.push(...messagesFromUserInput)
@@ -452,11 +607,12 @@ export class QueryEngine {
     // Transcript is still written (for post-hoc debugging); just not blocking.
     if (persistSession && messagesFromUserInput.length > 0) {
       const transcriptPromise = recordTranscript(messages)
-      if (isBareMode()) {
+      if (isBareMode() && !isSessionMessage) {
         void transcriptPromise
       } else {
         await transcriptPromise
         if (
+          isSessionMessage ||
           isEnvTruthy(process.env.CLAUDE_CODE_EAGER_FLUSH) ||
           isEnvTruthy(process.env.CLAUDE_CODE_IS_COWORK)
         ) {
@@ -465,13 +621,15 @@ export class QueryEngine {
       }
     }
 
+    if (isSessionMessage && options?.uuid) consumeSessionMessage(options.uuid)
+
     // Filter messages that should be acknowledged after transcript
     const replayableMessages = messagesFromUserInput.filter(
       msg =>
         (msg.type === 'user' &&
           !msg.isMeta && // Skip synthetic caveat messages
           !msg.toolUseResult && // Skip tool results (they'll be acked from query)
-          messageSelector().selectableUserMessagesFilter(msg)) || // Skip non-user-authored messages (task notifications, etc.)
+          (msg.scheduledTask || messageSelector().selectableUserMessagesFilter(msg))) || // Skip non-user-authored messages (task notifications, etc.)
         (msg.type === 'system' && msg.subtype === 'compact_boundary'), // Always ack compact boundaries
     )
     const messagesToAck = replayUserMessages ? replayableMessages : []
@@ -503,6 +661,12 @@ export class QueryEngine {
         tools,
         verbose,
         mainLoopModel,
+        refreshMainLoopModel: modelFromUserInput
+          ? undefined
+          : () =>
+              getMainLoopModelOverride() !== initialModelOverride
+                ? getMainLoopModel()
+                : mainLoopModel,
         thinkingConfig: initialThinkingConfig,
         mcpClients,
         mcpResources: {},
@@ -540,7 +704,7 @@ export class QueryEngine {
     ])
     headlessProfilerCheckpoint('after_skills_plugins')
 
-    yield buildSystemInitMessage({
+    const systemInitInputs = {
       tools,
       mcpClients,
       model: mainLoopModel,
@@ -551,7 +715,9 @@ export class QueryEngine {
       skills,
       plugins: enabledPlugins,
       fastMode: initialAppState.fastMode,
-    })
+    }
+    let reportedWorktree = getCurrentWorktreeSession()
+    yield buildSystemInitMessage(systemInitInputs)
 
     // Record when system message is yielded for headless latency tracking
     headlessProfilerCheckpoint('system_message_yielded')
@@ -643,6 +809,11 @@ export class QueryEngine {
         is_error: false,
         duration_ms: Date.now() - startTime,
         duration_api_ms: getTotalAPIDuration(),
+        // Generation-only timings for this turn. `duration_api_ms` covers the whole request
+        // including prefill, so a tokens/sec reading built from it understates fast models on
+        // long contexts; decode_ms is the span tokens were actually being emitted over.
+        ttft_ms: this.totalTtftMs,
+        decode_ms: this.totalDecodeMs,
         num_turns: messages.length - 1,
         result: resultText ?? '',
         stop_reason: null,
@@ -653,31 +824,36 @@ export class QueryEngine {
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
           mainLoopModel,
-          initialAppState.fastMode,
+          getAppState().fastMode,
         ),
         uuid: randomUUID(),
       }
       return
     }
 
+    const checkpointMessages = messagesFromUserInput.filter(messageSelector().selectableUserMessagesFilter)
     if (fileHistoryEnabled() && persistSession) {
-      messagesFromUserInput
-        .filter(messageSelector().selectableUserMessagesFilter)
-        .forEach(message => {
-          void fileHistoryMakeSnapshot(
-            (updater: (prev: FileHistoryState) => FileHistoryState) => {
-              setAppState(prev => ({
-                ...prev,
-                fileHistory: updater(prev.fileHistory),
-              }))
-            },
-            message.uuid,
-          )
-        })
+      for (const message of checkpointMessages) {
+        await fileHistoryMakeSnapshot(updater => setAppState(prev => ({ ...prev, fileHistory: updater(prev.fileHistory) })), message.uuid)
+      }
+    }
+
+    let checkpointCompleted = false
+    const completeCheckpoint = async () => {
+      if (checkpointCompleted) return
+      checkpointCompleted = true
+      const checkpointMessage = checkpointMessages.at(-1)
+      if (persistSession && checkpointMessage) {
+        await fileHistoryCompleteSnapshot(updater => setAppState(prev => ({ ...prev, fileHistory: updater(prev.fileHistory) })), checkpointMessage.uuid).catch(logError)
+        await flushSessionStorage()
+      }
     }
 
     // Track current message usage (reset on each message_start)
     let currentMessageUsage: NonNullableUsage = EMPTY_USAGE
+    // Same scope as currentMessageUsage: an attempt that dies before message_stop must
+    // discard its timings too, otherwise a retried request bills prefill time twice.
+    let currentMessageTtftMs = 0
     let turnCount = 1
     let hasAcknowledgedInitialMessages = false
     // Track structured output from StructuredOutput tool calls
@@ -694,7 +870,7 @@ export class QueryEngine {
       ? countToolCalls(this.mutableMessages, SYNTHETIC_OUTPUT_TOOL_NAME)
       : 0
 
-    for await (const message of query({
+    for await (const message of withFileHistoryCompletion(query({
       messages,
       systemPrompt,
       userContext,
@@ -705,7 +881,16 @@ export class QueryEngine {
       querySource: 'sdk',
       maxTurns,
       taskBudget,
-    })) {
+    }), completeCheckpoint)) {
+      const currentWorktree = getCurrentWorktreeSession()
+      if (currentWorktree !== reportedWorktree) {
+        // Enter/ExitWorktree changes cwd inside this turn. Publish it before
+        // the tool result, after its worktree-state record is visible to Git/UI
+        // readers, rather than waiting for the next user message's init.
+        await flushSessionStorage()
+        reportedWorktree = currentWorktree
+        yield buildSystemInitMessage(systemInitInputs)
+      }
       // Record assistant, user, and compact boundary messages
       if (
         message.type === 'assistant' ||
@@ -765,6 +950,7 @@ export class QueryEngine {
                 parent_tool_use_id: null,
                 uuid: msgToAck.uuid,
                 timestamp: msgToAck.timestamp,
+                ...(msgToAck.scheduledTask ? { scheduledTask: msgToAck.scheduledTask } : {}),
                 isReplay: true,
               } as SDKUserMessageReplay
             }
@@ -815,6 +1001,7 @@ export class QueryEngine {
               currentMessageUsage,
               message.event.message.usage,
             )
+            currentMessageTtftMs = message.ttftMs ?? 0
           }
           if (message.event.type === 'message_delta') {
             currentMessageUsage = updateUsage(
@@ -835,6 +1022,14 @@ export class QueryEngine {
               this.totalUsage,
               currentMessageUsage,
             )
+            this.totalDecodeMs += message.decodeMs ?? 0
+            this.totalTtftMs += currentMessageTtftMs
+            // Session-scoped twin of the turn totals above: survives across turns so the
+            // usage snapshot can report generation speed for the whole conversation.
+            addToTotalGenerationDuration(
+              message.decodeMs ?? 0,
+              currentMessageTtftMs,
+            )
           }
 
           if (includePartialMessages) {
@@ -849,11 +1044,24 @@ export class QueryEngine {
 
           break
         case 'attachment':
+          if (message.attachment.type === 'queued_command' && isPendingSessionMessage(message.attachment.source_uuid)) {
+            // Keep the stable delivery ID in the transcript index even when
+            // compaction removes this attachment from resumed context.
+            message.uuid = message.attachment.source_uuid!
+          }
           this.mutableMessages.push(message)
           // Record inline (same reason as progress above).
           if (persistSession) {
             messages.push(message)
-            void recordTranscript(messages)
+            if (message.attachment.type === 'queued_command' && isPendingSessionMessage(message.attachment.source_uuid)) {
+              await recordTranscript(messages)
+              await flushSessionStorage()
+            } else {
+              void recordTranscript(messages)
+            }
+          }
+          if (message.attachment.type === 'queued_command' && message.attachment.source_uuid) {
+            consumeSessionMessage(message.attachment.source_uuid)
           }
 
           // Extract structured output from StructuredOutput tool calls
@@ -870,6 +1078,7 @@ export class QueryEngine {
                 await flushSessionStorage()
               }
             }
+            await completeCheckpoint()
             yield {
               type: 'result',
               subtype: 'error_max_turns',
@@ -885,7 +1094,7 @@ export class QueryEngine {
               permission_denials: this.permissionDenials,
               fast_mode_state: getFastModeState(
                 mainLoopModel,
-                initialAppState.fastMode,
+                getAppState().fastMode,
               ),
               uuid: randomUUID(),
               errors: [
@@ -981,6 +1190,7 @@ export class QueryEngine {
               retry_delay_ms: message.retryInMs,
               error_status: message.error.status ?? null,
               error: categorizeRetryableAPIError(message.error),
+              ...getRetryableAPIErrorDiagnostics(message.error),
               session_id: getSessionId(),
               uuid: message.uuid,
             }
@@ -1019,6 +1229,7 @@ export class QueryEngine {
             await flushSessionStorage()
           }
         }
+        await completeCheckpoint()
         yield {
           type: 'result',
           subtype: 'error_max_budget_usd',
@@ -1034,7 +1245,7 @@ export class QueryEngine {
           permission_denials: this.permissionDenials,
           fast_mode_state: getFastModeState(
             mainLoopModel,
-            initialAppState.fastMode,
+            getAppState().fastMode,
           ),
           uuid: randomUUID(),
           errors: [`Reached maximum budget ($${maxBudgetUsd})`],
@@ -1062,6 +1273,7 @@ export class QueryEngine {
               await flushSessionStorage()
             }
           }
+          await completeCheckpoint()
           yield {
             type: 'result',
             subtype: 'error_max_structured_output_retries',
@@ -1077,7 +1289,7 @@ export class QueryEngine {
             permission_denials: this.permissionDenials,
             fast_mode_state: getFastModeState(
               mainLoopModel,
-              initialAppState.fastMode,
+              getAppState().fastMode,
             ),
             uuid: randomUUID(),
             errors: [
@@ -1108,6 +1320,9 @@ export class QueryEngine {
         ? (last(result.message.content)?.type ?? 'none')
         : 'n/a'
 
+    // Capture partial edits on stopped/error turns too, before their result.
+    await completeCheckpoint()
+
     // Flush buffered transcript writes before yielding result.
     // The desktop app kills the CLI process immediately after receiving the
     // result message, so any unflushed writes would be lost.
@@ -1121,6 +1336,7 @@ export class QueryEngine {
     }
 
     if (!isResultSuccessful(result, lastStopReason)) {
+      await completeCheckpoint()
       yield {
         type: 'result',
         subtype: 'error_during_execution',
@@ -1136,7 +1352,7 @@ export class QueryEngine {
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
           mainLoopModel,
-          initialAppState.fastMode,
+          getAppState().fastMode,
         ),
         uuid: randomUUID(),
         // Diagnostic prefix: these are what isResultSuccessful() checks — if
@@ -1173,6 +1389,8 @@ export class QueryEngine {
       isApiError = Boolean(result.isApiErrorMessage)
     }
 
+    await completeCheckpoint()
+
     yield {
       type: 'result',
       subtype: 'success',
@@ -1190,7 +1408,7 @@ export class QueryEngine {
       structured_output: structuredOutputFromTool,
       fast_mode_state: getFastModeState(
         mainLoopModel,
-        initialAppState.fastMode,
+        getAppState().fastMode,
       ),
       uuid: randomUUID(),
     }
@@ -1269,6 +1487,7 @@ export async function* ask({
   prompt,
   promptUuid,
   isMeta,
+  origin,
   cwd,
   tools,
   mcpClients,
@@ -1295,11 +1514,13 @@ export async function* ask({
   agents = [],
   setSDKStatus,
   orphanedPermission,
+  requiredComputerUse,
 }: {
   commands: Command[]
   prompt: string | Array<ContentBlockParam>
   promptUuid?: string
   isMeta?: boolean
+  origin?: MessageOrigin
   cwd: string
   tools: Tools
   verbose?: boolean
@@ -1324,8 +1545,9 @@ export async function* ask({
   includePartialMessages?: boolean
   handleElicitation?: ToolUseContext['handleElicitation']
   agents?: AgentDefinition[]
-  setSDKStatus?: (status: SDKStatus) => void
+  setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
   orphanedPermission?: OrphanedPermission
+  requiredComputerUse?: QueryEngineConfig['requiredComputerUse']
 }): AsyncGenerator<SDKMessage, void, unknown> {
   const engine = new QueryEngine({
     cwd,
@@ -1354,6 +1576,7 @@ export async function* ask({
     setSDKStatus,
     abortController,
     orphanedPermission,
+    requiredComputerUse,
     ...(feature('HISTORY_SNIP')
       ? {
           snipReplay: (yielded: Message, store: Message[]) => {
@@ -1369,6 +1592,7 @@ export async function* ask({
     yield* engine.submitMessage(prompt, {
       uuid: promptUuid,
       isMeta,
+      origin,
     })
   } finally {
     setReadFileCache(engine.getReadFileState())

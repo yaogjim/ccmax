@@ -37,15 +37,18 @@ export type PersistedWorktreeSession = {
 }
 
 export type SessionListSummary = {
+  isTeamWorker?: boolean
   title: string
   createdAt: string
   modifiedAt: string
   messageCount: number
   workDir: string | null
+  agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
   runtimeModelId?: string
   effortLevel?: string
+  openAIFastMode?: boolean
   repository?: PersistedRepositorySession
   worktreeSession?: PersistedWorktreeSession | null
 }

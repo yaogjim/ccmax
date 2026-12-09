@@ -221,6 +221,25 @@ export const goldenScenarios: GoldenScenario[] = [
     ],
   },
   {
+    id: 'teammate-permission-request',
+    description:
+      'A teammate can_use_tool prompt keeps display_name so the lead session can label the member.',
+    messages: [
+      {
+        type: 'control_request',
+        request_id: 'req_teammate_perm',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'Bash',
+          tool_use_id: 'toolu_teammate_perm',
+          input: { command: 'ls' },
+          description: 'list files',
+          display_name: 'researcher',
+        },
+      },
+    ],
+  },
+  {
     id: 'system-init-and-slash',
     description: 'Session init advertises slash commands; local command output renders separately.',
     messages: [
@@ -272,6 +291,18 @@ export const goldenScenarios: GoldenScenario[] = [
     ],
   },
   {
+    id: 'agent-run-stream',
+    description: 'A child run completion stays wrapped for its synthetic conversation.',
+    messages: [{
+      type: 'system',
+      subtype: 'agent_run_message',
+      run_agent_id: 'agent_golden_physical',
+      stream_id: 'agent_golden_invocation',
+      target_agent_id: 'agent_golden_target',
+      event_kind: 'complete',
+    }],
+  },
+  {
     id: 'task-lifecycle',
     description: 'Detached task frames update Activity without reviving an idle foreground turn.',
     messages: [
@@ -287,6 +318,27 @@ export const goldenScenarios: GoldenScenario[] = [
     messages: [
       { type: 'system', subtype: 'hook_started', hook_name: 'PreToolUse' },
       { type: 'system', subtype: 'hook_response', hook_name: 'PreToolUse', decision: 'allow' },
+    ],
+  },
+  {
+    id: 'fast-mode-status',
+    description: 'Fast mode runtime rejections and cooldown notices forward to clients as system notifications.',
+    messages: [
+      {
+        type: 'system',
+        subtype: 'fast_mode_status',
+        fast_mode_state: 'off',
+        reason: 'org_disabled',
+        message: 'Fast mode has been disabled by your organization',
+      },
+      {
+        type: 'system',
+        subtype: 'fast_mode_status',
+        fast_mode_state: 'cooldown',
+        reason: 'rate_limit',
+        reset_at: 1800000000000,
+        message: 'Fast mode rate limited (resuming in ~30s)',
+      },
     ],
   },
 ]

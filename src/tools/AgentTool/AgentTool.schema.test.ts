@@ -3,10 +3,18 @@ import { existsSync } from 'fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import {
+  getCwdState,
+  getOriginalCwd,
+  setCwdState,
+  setOriginalCwd,
+} from '../../bootstrap/state.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ToolUseContext } from '../../Tool.js'
 import * as localAgentTask from '../../tasks/LocalAgentTask/LocalAgentTask.js'
+import { resetGitFileWatcher } from '../../utils/git/gitFilesystem.js'
 import { createAssistantMessage } from '../../utils/messages.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import {
   getTeamFilePath,
   mutateTeamFileAsync,
@@ -125,6 +133,75 @@ describe('AgentTool team spawn preflight', () => {
   })
 })
 
+describe('AgentTool members staged for team review (#1856)', () => {
+  const STAGING_MESSAGE =
+    'Member recorded in the team draft, NOT started. Complete all members and tasks, then submit the whole plan with TeamPlan. Only human confirmation starts execution.'
+  // The shape spawnTeammate returns when a review-required team records the
+  // member in its draft plan instead of starting it.
+  const staged = {
+    status: 'teammate_staged',
+    prompt: 'Fix the touch gesture arbitration bugs.',
+    staged: true,
+    plan_id: 'plan-follow-up',
+    revision: 3,
+    message: STAGING_MESSAGE,
+    teammate_id: '',
+    agent_id: '',
+    agent_type: 'general-purpose',
+    name: 'fix-touch',
+    team_name: 'inkbook',
+    model: 'deepseek-v4-flash',
+    tmux_session_name: '',
+    tmux_window_name: '',
+    tmux_pane_id: '',
+  }
+
+  test('hands the lead the staging guidance and draft revision instead of failing the call', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      staged as never,
+      'toolu_staged_member',
+    )
+
+    expect(rendered).toEqual({
+      tool_use_id: 'toolu_staged_member',
+      type: 'tool_result',
+      content: [{
+        type: 'text',
+        text: [
+          STAGING_MESSAGE,
+          'name: fix-touch',
+          'team_name: inkbook',
+          'plan_id: plan-follow-up',
+          'revision: 3 (use it as TeamPlan expected_revision)',
+        ].join('\n'),
+      }],
+    })
+  })
+
+  test('still reports a started teammate as spawned', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      { ...staged, status: 'teammate_spawned', staged: undefined, teammate_id: 'fix-touch@inkbook' } as never,
+      'toolu_spawned_member',
+    )
+
+    expect(JSON.stringify(rendered)).toContain('Spawned successfully.')
+    expect(JSON.stringify(rendered)).not.toContain('NOT started')
+  })
+
+  test('missing optional staged metadata keeps recovery guidance without inventing a revision', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      { ...staged, message: undefined, team_name: undefined, plan_id: undefined, revision: undefined } as never,
+      'toolu_staged_fallback',
+    )
+    const text = JSON.stringify(rendered)
+    expect(text).toContain(STAGING_MESSAGE)
+    expect(text).toContain('name: fix-touch')
+    expect(text).not.toContain('undefined')
+    expect(text).not.toContain('plan_id:')
+    expect(text).not.toContain('revision:')
+  })
+})
+
 describe('AgentTool nested lifecycle ownership', () => {
   test('threads the immediate parent through registration, execution, and persistence', async () => {
     const appState = {
@@ -193,5 +270,151 @@ describe('AgentTool nested lifecycle ownership', () => {
       spawningToolUseId: 'toolu_parent_agent',
       ownerAgentId: 'parent-agent-run',
     }))
+  })
+})
+
+describe('AgentTool worktree isolation', () => {
+  let workspaceRoot = ''
+  let savedCwdState = ''
+  let savedOriginalCwd = ''
+
+  beforeEach(async () => {
+    savedCwdState = getCwdState()
+    savedOriginalCwd = getOriginalCwd()
+    workspaceRoot = await mkdtemp(join(tmpdir(), 'cc-haha-agent-isolation-'))
+    resetSettingsCache()
+    resetGitFileWatcher()
+  })
+
+  afterEach(async () => {
+    process.chdir(savedOriginalCwd)
+    setCwdState(savedCwdState)
+    setOriginalCwd(savedOriginalCwd)
+    resetGitFileWatcher()
+    resetSettingsCache()
+    await rm(workspaceRoot, { recursive: true, force: true })
+  })
+
+  function runGit(cwd: string, args: string[]): void {
+    const result = Bun.spawnSync(['git', ...args], {
+      cwd,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    if (result.exitCode !== 0) {
+      throw new Error(new TextDecoder().decode(result.stderr))
+    }
+  }
+
+  function enterWorkspace(dir: string): void {
+    setCwdState(dir)
+    setOriginalCwd(dir)
+    process.chdir(dir)
+  }
+
+  /** Spawn a background agent that asks for worktree isolation. */
+  async function spawnIsolatedAgent(): Promise<{
+    data: Record<string, unknown>
+    runAgentSpy: ReturnType<typeof spyOn<typeof runAgentModule, 'runAgent'>>
+    makeStream: () => void
+  }> {
+    const appState = {
+      ...getDefaultAppState(),
+      agentDefinitions: {
+        activeAgents: [GENERAL_PURPOSE_AGENT],
+        allAgents: [GENERAL_PURPOSE_AGENT],
+      },
+    }
+    const toolUseContext = {
+      options: {
+        mainLoopModel: 'sonnet',
+        tools: [],
+        mcpClients: [],
+        agentDefinitions: appState.agentDefinitions,
+      },
+      getAppState: () => appState,
+      setAppState: () => {},
+      messages: [],
+      toolUseId: 'toolu_isolated_agent',
+    } as unknown as ToolUseContext
+    spyOn(localAgentTask, 'registerAsyncAgent').mockReturnValue({
+      agentId: 'isolated-agent-run',
+      abortController: new AbortController(),
+    } as never)
+    let lifecycleParams:
+      | Parameters<typeof agentToolUtils.runAsyncAgentLifecycle>[0]
+      | undefined
+    spyOn(agentToolUtils, 'runAsyncAgentLifecycle').mockImplementation(
+      async params => {
+        lifecycleParams = params
+      },
+    )
+    const runAgentSpy = spyOn(runAgentModule, 'runAgent').mockImplementation(
+      (async function* () {}) as typeof runAgentModule.runAgent,
+    )
+
+    const result = await AgentTool.call(
+      {
+        description: 'Isolated worker',
+        prompt: 'Mutate files without touching the parent workspace.',
+        subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+        run_in_background: true,
+        isolation: 'worktree',
+      },
+      toolUseContext,
+      (async () => ({ behavior: 'allow' })) as never,
+      createAssistantMessage({ content: 'Launch the isolated agent.' }),
+    )
+
+    return {
+      data: result.data as Record<string, unknown>,
+      runAgentSpy,
+      makeStream: () => lifecycleParams?.makeStream(() => {}),
+    }
+  }
+
+  test('launches the agent in a plain directory and reports the skipped isolation', async () => {
+    enterWorkspace(workspaceRoot)
+
+    const { data, runAgentSpy, makeStream } = await spawnIsolatedAgent()
+
+    expect(data.status).toBe('async_launched')
+    expect(String(data.worktreeIsolationSkipped)).toContain(
+      'not a git repository',
+    )
+    makeStream()
+    expect(runAgentSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ worktreePath: undefined }),
+    )
+
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      data as never,
+      'toolu_isolated_agent',
+    )
+    expect(JSON.stringify(rendered)).toContain('worktree isolation was skipped')
+  })
+
+  test('still isolates the agent when the workspace is a repository', async () => {
+    const repoDir = join(workspaceRoot, 'repo')
+    await mkdir(repoDir, { recursive: true })
+    runGit(repoDir, ['init', '-b', 'main'])
+    runGit(repoDir, ['config', 'user.email', 'agent-test@example.com'])
+    runGit(repoDir, ['config', 'user.name', 'Agent Test'])
+    await writeFile(join(repoDir, 'README.md'), '# agent isolation test\n')
+    runGit(repoDir, ['add', '.'])
+    runGit(repoDir, ['commit', '-m', 'initial'])
+    enterWorkspace(repoDir)
+
+    const { data, runAgentSpy, makeStream } = await spawnIsolatedAgent()
+
+    expect(data.worktreeIsolationSkipped).toBeUndefined()
+    makeStream()
+    expect(runAgentSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        worktreePath: expect.stringContaining(
+          join('.claude', 'worktrees', 'agent-'),
+        ),
+      }),
+    )
   })
 })

@@ -1,19 +1,28 @@
+import { useEffect } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ServerProfilesState } from '../../lib/desktopHost/types'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
+import {
+  hydrateProjectDisplayNames,
+  resolveProjectDisplayName,
+} from '../../stores/projectDisplayNameStore'
 
 const mocks = vi.hoisted(() => ({
   initializeDesktopServerUrl: vi.fn(),
   isTauriRuntime: false,
-  isMobile: false,
+  layout: 'desktop' as 'desktop' | 'phone' | 'tablet',
+  mobileHandoff: 'unavailable' as 'checking' | 'leaving' | 'unavailable',
+  mobileHandoffReady: [] as boolean[],
+  mobileHandoffEligible: [] as boolean[],
   fetchAll: vi.fn(),
   restoreTabs: vi.fn(),
   connectToSession: vi.fn(),
   setActiveTab: vi.fn(),
   openTab: vi.fn(),
-  openTraceTab: vi.fn(),
   getDesktopUiPreferences: vi.fn(),
   updatePetPreferences: vi.fn(),
   tabState: {
@@ -35,6 +44,7 @@ vi.mock('../../lib/desktopRuntime', () => ({
   isDesktopRuntime: () => mocks.isTauriRuntime,
   isH5ConnectionRequiredError: (error: unknown) =>
     error instanceof Error && error.name === 'H5ConnectionRequiredError',
+  readStoredH5Connection: () => ({ serverUrl: null, token: null }),
 }))
 
 vi.mock('../../stores/settingsStore', () => ({
@@ -42,8 +52,28 @@ vi.mock('../../stores/settingsStore', () => ({
     selector({ fetchAll: mocks.fetchAll }),
 }))
 
-vi.mock('../../hooks/useMobileViewport', () => ({
-  useMobileViewport: () => mocks.isMobile,
+vi.mock('../mobile/mobileShellLayout', () => ({
+  useMobileShellLayout: () => mocks.layout,
+}))
+
+// The probe and redirect have their own suite; here only what the shell shows
+// while it runs, and when it is allowed to start.
+vi.mock('../mobile/mobileH5Handoff', () => ({
+  phoneAppCanAuthenticate: () => true,
+  useMobileH5Handoff: ({ ready, eligible }: { ready: boolean; eligible: () => boolean }) => {
+    mocks.mobileHandoffReady.push(ready)
+    if (ready) mocks.mobileHandoffEligible.push(eligible())
+    return mocks.mobileHandoff
+  },
+}))
+
+// The phone and tablet frame has its own suite against real stores; here only
+// the hand-off is checked: which layout it is given and whether the desktop UI
+// preferences request reaches it, since no Sidebar mounts to consume it.
+vi.mock('../mobile/MobileShell', () => ({
+  MobileShell: ({ layout, preferencesRequest }: { layout: string; preferencesRequest: Promise<unknown> | null }) => (
+    <div data-testid="mobile-shell-stub" data-layout={layout} data-has-preferences={preferencesRequest ? 'yes' : 'no'} />
+  ),
 }))
 
 vi.mock('../../stores/tabStore', () => {
@@ -61,8 +91,9 @@ vi.mock('../../stores/tabStore', () => {
     activeTabId: mocks.tabState.activeTabId,
     tabs: mocks.tabState.tabs,
     openTab: mocks.openTab,
-    openTraceTab: mocks.openTraceTab,
     setActiveTab: mocks.setActiveTab,
+    saveTabs: vi.fn(),
+    resetInMemoryTabsForProfileSwitch: vi.fn(),
   })
   useTabStore.setState = (next: { activeTabId?: string | null }) => {
     if ('activeTabId' in next) mocks.tabState.activeTabId = next.activeTabId ?? null
@@ -78,6 +109,7 @@ vi.mock('../../stores/chatStore', () => ({
     getState: () => ({
       connectToSession: mocks.connectToSession,
     }),
+    setState: vi.fn(),
   },
 }))
 
@@ -90,7 +122,27 @@ vi.mock('../../i18n', () => ({
 }))
 
 vi.mock('./Sidebar', () => ({
-  Sidebar: () => <aside>sidebar loaded</aside>,
+  Sidebar: ({
+    desktopUiPreferencesRequest,
+    onDesktopUiPreferencesConsumed,
+  }: {
+    desktopUiPreferencesRequest?: Promise<unknown> | null
+    onDesktopUiPreferencesConsumed?: (request: Promise<unknown>) => void
+  }) => {
+    useEffect(() => {
+      if (!desktopUiPreferencesRequest) return
+      let cancelled = false
+      void desktopUiPreferencesRequest
+        .finally(() => {
+          if (!cancelled) onDesktopUiPreferencesConsumed?.(desktopUiPreferencesRequest)
+        })
+        .catch(() => undefined)
+      return () => {
+        cancelled = true
+      }
+    }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
+    return <aside>sidebar loaded</aside>
+  },
 }))
 
 vi.mock('./ContentRouter', () => ({
@@ -111,14 +163,6 @@ vi.mock('./H5ConnectionView', () => ({
   ),
 }))
 
-vi.mock('../../pages/TraceSession', () => ({
-  TraceSession: ({ sessionId, standalone }: { sessionId: string; standalone?: boolean }) => (
-    <section data-standalone={standalone ? 'true' : 'false'} data-testid="trace-session">
-      trace:{sessionId}
-    </section>
-  ),
-}))
-
 vi.mock('@/components/layout/Toast', () => ({
   ToastContainer: () => null,
 }))
@@ -132,8 +176,14 @@ import { AppShell } from './AppShell'
 describe('AppShell boot flow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    act(() => {
+      hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
+    })
     mocks.isTauriRuntime = false
-    mocks.isMobile = false
+    mocks.layout = 'desktop'
+    mocks.mobileHandoff = 'unavailable'
+    mocks.mobileHandoffReady = []
+    mocks.mobileHandoffEligible = []
     mocks.initializeDesktopServerUrl.mockResolvedValue('http://127.0.0.1:3456')
     mocks.fetchAll.mockResolvedValue(undefined)
     mocks.restoreTabs.mockResolvedValue(undefined)
@@ -143,6 +193,7 @@ describe('AppShell boot flow', () => {
         schemaVersion: 3,
         sidebar: {},
         profile: {},
+        projectDisplayNames: {},
         pet: {
           enabled: false,
           selectedPetId: 'dada-code',
@@ -159,6 +210,7 @@ describe('AppShell boot flow', () => {
         schemaVersion: 3,
         sidebar: {},
         profile: {},
+        projectDisplayNames: {},
         pet: {
           enabled: false,
           selectedPetId: 'dada-code',
@@ -170,13 +222,26 @@ describe('AppShell boot flow', () => {
       },
     })
     mocks.openTab.mockReset()
-    mocks.openTraceTab.mockReset()
     mocks.setActiveTab.mockImplementation((sessionId: string) => {
       mocks.tabState.activeTabId = sessionId
     })
     mocks.tabState.activeTabId = null
     mocks.tabState.tabs = []
+    useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'left' })
     useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
+    useServerConnectionStore.setState({
+      initialized: false,
+      activeProfileId: 'local',
+      activeMode: 'local',
+      localSidecarRunning: true,
+      profiles: [],
+      connectionStatus: 'idle',
+      lastError: null,
+      latencyMs: null,
+      pendingBusySwitch: null,
+      switching: false,
+      switchGeneration: 0,
+    })
     useUIStore.setState({ sidebarOpen: true })
     Reflect.deleteProperty(window, 'desktopHost')
     window.history.pushState({}, '', '/')
@@ -301,6 +366,16 @@ describe('AppShell boot flow', () => {
     expect(screen.queryByText('app.serverFailed')).not.toBeInTheDocument()
   })
 
+  it('keeps the app usable when desktop UI preferences are unavailable', async () => {
+    mocks.getDesktopUiPreferences.mockRejectedValueOnce(new Error('preferences unavailable'))
+
+    render(<AppShell />)
+
+    expect(await screen.findByText('sidebar loaded')).toBeInTheDocument()
+    expect(screen.getByText('content loaded')).toBeInTheDocument()
+    expect(screen.queryByText('app.serverFailed')).not.toBeInTheDocument()
+  })
+
   it('reconnects the restored active session tab after boot', async () => {
     mocks.tabState.activeTabId = 'session-1'
     mocks.tabState.tabs = [
@@ -340,51 +415,16 @@ describe('AppShell boot flow', () => {
     })
   })
 
-  it('opens a trace tab from a session-scoped trace deep link', async () => {
-    window.history.pushState({}, '', '/?traceSessionId=session-deep-link')
-
-    render(<AppShell />)
-
-    await screen.findByText('sidebar loaded')
-    await waitFor(() => {
-      // No session in the store yet, so the id prefix is all the title we have.
-      expect(mocks.openTraceTab).toHaveBeenCalledWith('session-deep-link', 'session-')
-    })
-    expect(mocks.connectToSession).not.toHaveBeenCalled()
-  })
-
-  it('titles a deep-linked trace tab with the session once the store knows it', async () => {
-    useSessionStore.setState({
-      sessions: [{
-        id: 'session-deep-link',
-        title: 'Debug stuck agent',
-        createdAt: '2026-06-09T10:00:00.000Z',
-        modifiedAt: '2026-06-09T10:10:00.000Z',
-        messageCount: 2,
-        projectPath: '/tmp',
-        workDir: '/tmp',
-        workDirExists: true,
-      }],
-    })
-    window.history.pushState({}, '', '/?traceSessionId=session-deep-link')
-
-    render(<AppShell />)
-
-    await screen.findByText('sidebar loaded')
-    await waitFor(() => {
-      expect(mocks.openTraceTab).toHaveBeenCalledWith('session-deep-link', 'Debug stuck agent')
-    })
-  })
-
-  it('renders a dedicated trace window shell from traceWindow deep links', async () => {
+  it('boots the normal shell for a retired trace-window deep link', async () => {
+    // Trace windows and `?traceSessionId=` deep links were removed with the
+    // standalone Trace page; a stale URL must not hide the workspace shell.
     window.history.pushState({}, '', '/?traceWindow=1&traceSessionId=session-window')
 
     render(<AppShell />)
 
-    expect(await screen.findByTestId('trace-session')).toHaveTextContent('trace:session-window')
-    expect(screen.getByTestId('trace-session')).toHaveAttribute('data-standalone', 'true')
-    expect(screen.queryByText('sidebar loaded')).not.toBeInTheDocument()
-    expect(mocks.restoreTabs).not.toHaveBeenCalled()
+    await screen.findByText('sidebar loaded')
+    await waitFor(() => expect(mocks.restoreTabs).toHaveBeenCalledTimes(1))
+    expect(mocks.openTab).not.toHaveBeenCalled()
   })
 
   it('routes native menu navigation through the desktop host', async () => {
@@ -422,6 +462,7 @@ describe('AppShell boot flow', () => {
         schemaVersion: 3,
         sidebar: {},
         profile: {},
+        projectDisplayNames: {},
         pet: {
           enabled: true,
           selectedPetId: 'dada-code',
@@ -522,87 +563,375 @@ describe('AppShell boot flow', () => {
     expect(screen.queryByText('h5 connection view')).not.toBeInTheDocument()
   })
 
-  it('renders a mobile drawer toggle and backdrop in browser H5 mode', async () => {
-    mocks.isMobile = true
+  it('hydrates project display names on a phone, where no sidebar mounts to do it', async () => {
+    mocks.layout = 'phone'
+    mocks.getDesktopUiPreferences.mockResolvedValueOnce({
+      exists: true,
+      preferences: {
+        schemaVersion: 5,
+        sidebar: {},
+        profile: {},
+        projectDisplayNames: { '/workspace/project': 'Mobile alias' },
+        pet: {
+          enabled: false,
+          selectedPetId: 'dada-code',
+          size: 144,
+          collapsed: false,
+          motionEnabled: true,
+          lastSessionId: null,
+        },
+      },
+    })
 
     render(<AppShell />)
 
-    await screen.findByText('content loaded')
-
-    await waitFor(() => {
-      expect(useUIStore.getState().sidebarOpen).toBe(false)
-    })
-
-    expect(screen.getByTestId('sidebar-shell')).toHaveAttribute('data-state', 'closed')
-    expect(screen.getByTestId('sidebar-shell')).toHaveAttribute('aria-hidden', 'true')
-    expect(screen.getByTestId('sidebar-shell')).toHaveAttribute('inert')
+    const shell = await screen.findByTestId('mobile-shell-stub')
+    expect(shell).toHaveAttribute('data-layout', 'phone')
+    // The phone list reads hidden projects from this request.
+    expect(shell).toHaveAttribute('data-has-preferences', 'yes')
     expect(screen.queryByText('sidebar loaded')).not.toBeInTheDocument()
-    expect(screen.getByTestId('mobile-sidebar-toggle')).toBeInTheDocument()
-    expect(screen.queryByTestId('sidebar-backdrop')).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByTestId('mobile-sidebar-toggle'))
-
-    expect(useUIStore.getState().sidebarOpen).toBe(true)
-    expect(screen.getByTestId('sidebar-shell')).toHaveAttribute('data-state', 'open')
-    expect(screen.getByText('sidebar loaded')).toBeInTheDocument()
-    expect(screen.getByTestId('sidebar-backdrop')).toBeInTheDocument()
-
-    fireEvent.click(screen.getByTestId('sidebar-backdrop'))
-
-    expect(useUIStore.getState().sidebarOpen).toBe(false)
-    expect(screen.getByTestId('sidebar-shell')).toHaveAttribute('data-state', 'closed')
-  })
-
-  it('shares the mobile drawer row with the active session title', async () => {
-    mocks.isMobile = true
-    mocks.tabState.activeTabId = 'session-mobile'
-    mocks.tabState.tabs = [
-      { sessionId: 'session-mobile', title: 'Fallback tab title', type: 'session', status: 'running' },
-    ]
-    useSessionStore.setState({
-      sessions: [{
-        id: 'session-mobile',
-        title: 'Analyze recent commits',
-        createdAt: '2026-05-10T00:00:00.000Z',
-        modifiedAt: new Date().toISOString(),
-        messageCount: 7,
-        projectPath: '/tmp/project',
-        workDir: '/tmp/project',
-        workDirExists: true,
-      }],
-      activeSessionId: 'session-mobile',
-      isLoading: false,
-      error: null,
-    })
-
-    render(<AppShell />)
-
-    await screen.findByText('content loaded')
-
-    const header = screen.getByTestId('mobile-session-header')
-    expect(header).toHaveTextContent('Analyze recent commits')
-    expect(header).toHaveTextContent('session.active')
-    expect(header).toHaveTextContent('session.messages')
-    // 44px — the hamburger is the primary mobile navigation target, and the
-    // platform minimum for primary touch targets is 44, not the 40 it shipped
-    // at (IconButton's own size doc had the two tiers reversed).
-    expect(screen.getByTestId('mobile-sidebar-toggle')).toHaveClass('h-11', 'w-11')
-  })
-
-  it('keeps browser H5 mobile on chat tabs when settings was restored as active', async () => {
-    mocks.isMobile = true
-    mocks.tabState.activeTabId = '__settings__'
-    mocks.tabState.tabs = [
-      { sessionId: '__settings__', title: 'Settings', type: 'settings', status: 'idle' },
-      { sessionId: 'session-1', title: 'Existing session', type: 'session', status: 'idle' },
-    ]
-
-    render(<AppShell />)
-
-    await screen.findByText('content loaded')
     expect(screen.queryByText('tabs loaded')).not.toBeInTheDocument()
     await waitFor(() => {
-      expect(mocks.setActiveTab).toHaveBeenCalledWith('session-1')
+      expect(resolveProjectDisplayName('/workspace/project')).toBe('Mobile alias')
     })
+    expect(mocks.getDesktopUiPreferences).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves a phone for the phone app only after the connection is ready, without flashing the built-in shell', async () => {
+    mocks.layout = 'phone'
+    mocks.mobileHandoff = 'leaving'
+
+    render(<AppShell />)
+
+    await waitFor(() => expect(mocks.mobileHandoffEligible.at(-1)).toBe(true))
+    // Before bootstrap finished it was never asked to decide.
+    expect(mocks.mobileHandoffReady[0]).toBe(false)
+    expect(screen.getByText('app.launching')).toBeInTheDocument()
+    expect(screen.queryByTestId('mobile-shell-stub')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('sidebar-shell')).not.toBeInTheDocument()
+  })
+
+  it('never hands a desktop window to the phone app', async () => {
+    mocks.layout = 'desktop'
+    mocks.mobileHandoff = 'leaving'
+
+    render(<AppShell />)
+
+    await screen.findByText('content loaded')
+    expect(mocks.mobileHandoffEligible.length).toBeGreaterThan(0)
+    expect(mocks.mobileHandoffEligible.every((eligible) => !eligible)).toBe(true)
+  })
+
+  it('hands a touch tablet to the mobile shell instead of the desktop chrome', async () => {
+    mocks.layout = 'tablet'
+
+    render(<AppShell />)
+
+    expect(await screen.findByTestId('mobile-shell-stub')).toHaveAttribute('data-layout', 'tablet')
+    expect(screen.queryByTestId('sidebar-shell')).not.toBeInTheDocument()
+    expect(screen.queryByText('tabs loaded')).not.toBeInTheDocument()
+  })
+
+  it('keeps the sidebar, tab strip and resize handle on a desktop window', async () => {
+    mocks.layout = 'desktop'
+
+    render(<AppShell />)
+
+    await screen.findByText('content loaded')
+    expect(screen.getByText('sidebar loaded')).toBeInTheDocument()
+    expect(screen.getByText('tabs loaded')).toBeInTheDocument()
+    expect(screen.getByTestId('sidebar-resize-handle')).toBeInTheDocument()
+    expect(screen.queryByTestId('mobile-shell-stub')).not.toBeInTheDocument()
+  })
+
+  it('frames the desktop workspace with the V6C ambient wall and calm reading canvas without grain', async () => {
+    mocks.layout = 'desktop'
+
+    const { container } = render(<AppShell />)
+
+    await screen.findByText('content loaded')
+    const shell = container.querySelector('.app-shell')
+    const main = screen.getByRole('main')
+    expect(shell).toHaveClass('v6c-ambient-shell')
+    expect(shell).not.toHaveClass('surface-grain')
+    expect(main).toHaveAttribute('data-canvas-inset', 'false')
+    expect(main).toHaveClass(
+      'v6c-main-canvas',
+      'border-l',
+      'border-[var(--color-border)]',
+    )
+    expect(main).not.toHaveClass('surface-grain', 'md:m-1.5', 'md:rounded-[var(--radius-lg)]')
+  })
+
+  it('reverses the desktop shell and flips the canvas border without remounting content when docked right', async () => {
+    mocks.layout = 'desktop'
+
+    const { container } = render(<AppShell />)
+
+    const content = await screen.findByText('content loaded')
+    const shell = container.querySelector('.app-shell')!
+    const sidebarShell = screen.getByTestId('sidebar-shell')
+    const main = screen.getByRole('main')
+
+    expect(shell).toHaveAttribute('data-sidebar-position', 'left')
+    expect(shell).not.toHaveClass('flex-row-reverse')
+    expect(sidebarShell).toHaveAttribute('data-position', 'left')
+    expect(main).toHaveClass('border-l')
+
+    act(() => {
+      useUIStore.getState().setSidebarPosition('right')
+    })
+
+    expect(shell).toHaveAttribute('data-sidebar-position', 'right')
+    expect(shell).toHaveClass('flex-row-reverse')
+    expect(sidebarShell).toHaveAttribute('data-position', 'right')
+    expect(main).toHaveAttribute('data-sidebar-position', 'right')
+    expect(main).toHaveClass('border-r')
+    expect(main).not.toHaveClass('border-l')
+    // Flipping sides via flex-row-reverse keeps mounted content intact (no webview/terminal reload).
+    expect(screen.getByText('content loaded')).toBe(content)
+  })
+
+  it('pins custom Windows window controls to the top-right corner of the shell when the sidebar is docked right', async () => {
+    mocks.layout = 'desktop'
+    const previousHost = window.desktopHost
+    const previousPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform')
+    Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'Win32' })
+    window.desktopHost = {
+      kind: 'electron',
+      isDesktop: true,
+      capabilities: {
+        appMode: false,
+        dialogs: false,
+        notifications: false,
+        previewWebview: false,
+        shell: false,
+        terminal: false,
+        updates: false,
+        windowControls: true,
+        zoom: false,
+      },
+      window: {
+        minimize: vi.fn().mockResolvedValue(undefined),
+        toggleMaximize: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+        startDragging: vi.fn().mockResolvedValue(undefined),
+        requestAttention: vi.fn().mockResolvedValue(undefined),
+        focus: vi.fn().mockResolvedValue(undefined),
+        isMaximized: vi.fn().mockResolvedValue(false),
+        onResized: vi.fn().mockResolvedValue(() => {}),
+        onNativeMenuNavigate: vi.fn().mockResolvedValue(() => {}),
+      },
+    } as any
+
+    try {
+      useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'right' })
+      render(<AppShell />)
+      await screen.findByText('content loaded')
+
+      const shellControls = screen.getByTestId('app-shell-window-controls')
+      expect(shellControls).toBeInTheDocument()
+      expect(shellControls).not.toHaveClass('border-b')
+
+      act(() => {
+        useUIStore.getState().setSidebarOpen(false)
+      })
+      expect(screen.getByTestId('app-shell-window-controls')).toHaveClass('border-b', 'bg-[var(--color-surface)]')
+
+      act(() => {
+        useUIStore.getState().setSidebarPosition('left')
+      })
+      expect(screen.queryByTestId('app-shell-window-controls')).not.toBeInTheDocument()
+    } finally {
+      window.desktopHost = previousHost
+      if (previousPlatform) {
+        Object.defineProperty(window.navigator, 'platform', previousPlatform)
+      } else {
+        Reflect.deleteProperty(window.navigator, 'platform')
+      }
+    }
+  })
+
+  it('lets the user switch back to Local immediately while stuck connecting to an offline LAN server', async () => {
+    mocks.isTauriRuntime = true
+    const remoteState = {
+      activeProfileId: 'srv-lan',
+      activeMode: 'remote' as const,
+      localSidecarRunning: false,
+      profiles: [
+        {
+          id: 'local',
+          name: 'Local',
+          mode: 'local' as const,
+          baseUrl: 'http://127.0.0.1:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: null,
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: 'darwin',
+          lastKnownVersion: null,
+        },
+        {
+          id: 'srv-lan',
+          name: 'Office Mac',
+          mode: 'remote' as const,
+          baseUrl: 'http://192.168.1.50:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: 'cch_...1234',
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: null,
+          lastKnownVersion: null,
+        },
+      ],
+    }
+    const localState = {
+      ...remoteState,
+      activeProfileId: 'local',
+      activeMode: 'local' as const,
+      localSidecarRunning: true,
+    }
+
+    let currentHostState: ServerProfilesState = remoteState
+    const switchProfileMock = vi.fn().mockImplementation(async () => {
+      currentHostState = localState
+      return {
+        status: 'switched' as const,
+        state: localState,
+        serverUrl: 'http://127.0.0.1:3456',
+        authToken: 'local-token',
+      }
+    })
+    window.desktopHost = {
+      isDesktop: true,
+      window: {
+        onNativeMenuNavigate: vi.fn().mockResolvedValue(vi.fn()),
+      },
+      pets: {
+        show: vi.fn().mockResolvedValue(undefined),
+        onNavigateSession: vi.fn().mockResolvedValue(vi.fn()),
+      },
+      serverProfiles: {
+        getState: vi.fn().mockImplementation(async () => currentHostState),
+        switchProfile: switchProfileMock,
+        onProfileChanged: vi.fn().mockResolvedValue(vi.fn()),
+      },
+    } as any
+
+    let remoteStartupSignal: AbortSignal | undefined
+    mocks.initializeDesktopServerUrl
+      .mockImplementationOnce((options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
+        remoteStartupSignal = options?.signal
+        remoteStartupSignal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'))
+        }, { once: true })
+      }))
+      .mockResolvedValueOnce('http://127.0.0.1:3456')
+
+    render(<AppShell />)
+
+    expect(await screen.findByText('app.connectingRemote')).toBeInTheDocument()
+    expect(screen.getByText('http://192.168.1.50:3456')).toBeInTheDocument()
+    const switchBtn = screen.getByRole('button', { name: 'serverConnection.switchBackToLocal' })
+    expect(switchBtn).toBeInTheDocument()
+
+    fireEvent.click(switchBtn)
+
+    await waitFor(() => {
+      expect(remoteStartupSignal?.aborted).toBe(true)
+    })
+    expect(switchProfileMock).toHaveBeenCalledWith({
+      profileId: 'local',
+      localSidecarPolicy: 'auto',
+    })
+    expect(await screen.findByText('sidebar loaded')).toBeInTheDocument()
+    expect(useServerConnectionStore.getState().activeMode).toBe('local')
+  })
+
+  it('recovers from a remote startup failure via StartupErrorView retry and switch-back-to-local', async () => {
+    mocks.isTauriRuntime = true
+    const remoteState = {
+      activeProfileId: 'srv-lan',
+      activeMode: 'remote' as const,
+      localSidecarRunning: false,
+      profiles: [
+        {
+          id: 'local',
+          name: 'Local',
+          mode: 'local' as const,
+          baseUrl: 'http://127.0.0.1:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: null,
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: 'darwin',
+          lastKnownVersion: null,
+        },
+        {
+          id: 'srv-lan',
+          name: 'Office Mac',
+          mode: 'remote' as const,
+          baseUrl: 'http://192.168.1.50:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: 'cch_...1234',
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: null,
+          lastKnownVersion: null,
+        },
+      ],
+    }
+    const localState = {
+      ...remoteState,
+      activeProfileId: 'local',
+      activeMode: 'local' as const,
+      localSidecarRunning: true,
+    }
+
+    let currentHostState: ServerProfilesState = remoteState
+    const switchProfileMock = vi.fn().mockImplementation(async () => {
+      currentHostState = localState
+      return {
+        status: 'switched' as const,
+        state: localState,
+        serverUrl: 'http://127.0.0.1:3456',
+        authToken: 'local-token',
+      }
+    })
+    window.desktopHost = {
+      isDesktop: true,
+      window: {
+        onNativeMenuNavigate: vi.fn().mockResolvedValue(vi.fn()),
+      },
+      pets: {
+        show: vi.fn().mockResolvedValue(undefined),
+        onNavigateSession: vi.fn().mockResolvedValue(vi.fn()),
+      },
+      serverProfiles: {
+        getState: vi.fn().mockImplementation(async () => currentHostState),
+        switchProfile: switchProfileMock,
+        onProfileChanged: vi.fn().mockResolvedValue(vi.fn()),
+      },
+    } as any
+
+    mocks.initializeDesktopServerUrl
+      .mockRejectedValueOnce(new Error('Server healthcheck failed: Timed out connecting to http://192.168.1.50:3456 after 5s'))
+      .mockRejectedValueOnce(new Error('Server healthcheck failed: Timed out connecting to http://192.168.1.50:3456 after 5s'))
+      .mockResolvedValueOnce('http://127.0.0.1:3456')
+
+    render(<AppShell />)
+
+    expect(await screen.findByText('app.remoteServerFailedNamed')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }))
+    expect(await screen.findByText('app.remoteServerFailedNamed')).toBeInTheDocument()
+    expect(mocks.initializeDesktopServerUrl).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(screen.getByRole('button', { name: 'serverConnection.switchBackToLocal' }))
+    expect(await screen.findByText('sidebar loaded')).toBeInTheDocument()
+    expect(useServerConnectionStore.getState().activeMode).toBe('local')
   })
 })

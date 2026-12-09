@@ -13,11 +13,13 @@ import {
   getTotalCacheCreationInputTokens,
   getTotalCacheReadInputTokens,
   getTotalCostUSD,
+  getTotalDecodeDuration,
   getTotalDuration,
   getTotalInputTokens,
   getTotalLinesAdded,
   getTotalLinesRemoved,
   getTotalOutputTokens,
+  getTotalTtftDuration,
   getTotalToolDuration,
   getTotalWebSearchRequests,
   getUsageForModel,
@@ -38,7 +40,7 @@ import {
   saveCurrentProjectConfig,
 } from './utils/config.js'
 import {
-  getContextWindowForModel,
+  getEffectiveModelContextWindow,
   getModelMaxOutputTokens,
 } from './utils/context.js'
 import { isFastModeEnabled } from './utils/fastMode.js'
@@ -73,6 +75,10 @@ export type SessionUsageSnapshot = {
   costDisplay: string
   hasUnknownModelCost: boolean
   totalAPIDuration: number
+  // Time the model spent emitting tokens, excluding prefill and tool execution. Zero when
+  // no streamed response reported a decode span (non-streaming fallback, aborted turn).
+  totalDecodeDuration: number
+  totalTtftDuration: number
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -100,6 +106,8 @@ type StoredCostState = {
   totalCostUSD: number
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
+  totalDecodeDuration: number
+  totalTtftDuration: number
   totalToolDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -130,7 +138,7 @@ export function getStoredSessionCosts(
         model,
         {
           ...usage,
-          contextWindow: getContextWindowForModel(model, getSdkBetas()),
+          contextWindow: getEffectiveModelContextWindow(model, getSdkBetas()),
           maxOutputTokens: getModelMaxOutputTokens(model).default,
         },
       ]),
@@ -142,6 +150,8 @@ export function getStoredSessionCosts(
     totalAPIDuration: projectConfig.lastAPIDuration ?? 0,
     totalAPIDurationWithoutRetries:
       projectConfig.lastAPIDurationWithoutRetries ?? 0,
+    totalDecodeDuration: projectConfig.lastDecodeDuration ?? 0,
+    totalTtftDuration: projectConfig.lastTtftDuration ?? 0,
     totalToolDuration: projectConfig.lastToolDuration ?? 0,
     totalLinesAdded: projectConfig.lastLinesAdded ?? 0,
     totalLinesRemoved: projectConfig.lastLinesRemoved ?? 0,
@@ -174,6 +184,8 @@ export function saveCurrentSessionCosts(fpsMetrics?: FpsMetrics): void {
     lastCost: getTotalCostUSD(),
     lastAPIDuration: getTotalAPIDuration(),
     lastAPIDurationWithoutRetries: getTotalAPIDurationWithoutRetries(),
+    lastDecodeDuration: getTotalDecodeDuration(),
+    lastTtftDuration: getTotalTtftDuration(),
     lastToolDuration: getTotalToolDuration(),
     lastDuration: getTotalDuration(),
     lastLinesAdded: getTotalLinesAdded(),
@@ -272,11 +284,20 @@ ${modelUsageDisplay}`,
 }
 
 export function getSessionUsageSnapshot(): SessionUsageSnapshot {
+  // Prefer request-only API duration over retry-inclusive duration so 429/529
+  // backoff sleeps do not artificially depress reported tokens/sec. Fall back
+  // to totalAPIDuration when restoring legacy snapshots without that field.
+  const apiDurationWithoutRetries = getTotalAPIDurationWithoutRetries()
   return {
     totalCostUSD: getTotalCostUSD(),
     costDisplay: formatCost(getTotalCostUSD()),
     hasUnknownModelCost: hasUnknownModelCost(),
-    totalAPIDuration: getTotalAPIDuration(),
+    totalAPIDuration:
+      apiDurationWithoutRetries > 0
+        ? apiDurationWithoutRetries
+        : getTotalAPIDuration(),
+    totalDecodeDuration: getTotalDecodeDuration(),
+    totalTtftDuration: getTotalTtftDuration(),
     totalDuration: getTotalDuration(),
     totalLinesAdded: getTotalLinesAdded(),
     totalLinesRemoved: getTotalLinesRemoved(),
@@ -328,7 +349,7 @@ function addToTotalModelUsage(
   modelUsage.webSearchRequests +=
     usage.server_tool_use?.web_search_requests ?? 0
   modelUsage.costUSD += cost
-  modelUsage.contextWindow = getContextWindowForModel(model, getSdkBetas())
+  modelUsage.contextWindow = getEffectiveModelContextWindow(model, getSdkBetas())
   modelUsage.maxOutputTokens = getModelMaxOutputTokens(model).default
   return modelUsage
 }

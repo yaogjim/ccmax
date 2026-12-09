@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildMainSessionActivityModel,
   buildSessionActivityModel,
+  getMainSessionActivityModel,
   getVisibleActivitySections,
   hasVisibleSessionActivity,
 } from './sessionActivityModel'
 import { createBackgroundTaskDismissKey } from '../../lib/backgroundTasks'
 import type { BackgroundAgentTask, AgentTaskNotification, UIMessage } from '../../types/chat'
 import type { CLITask } from '../../types/cliTask'
+import type { WorkflowRun } from '../../types/workflow'
 
 const task = (overrides: Partial<CLITask>): CLITask => ({
   id: 'task-1',
@@ -464,6 +467,305 @@ describe('buildSessionActivityModel', () => {
     expect(model.badgeCount).toBe(4)
   })
 
+  it('keeps Team launch rows out of main Activity without hiding direct SubAgents', () => {
+    const teamLaunch: UIMessage = {
+      id: 'team-agent-tool',
+      type: 'tool_use',
+      toolName: 'Agent',
+      toolUseId: 'team-agent-tool',
+      input: {
+        description: '分析桌面端 UI 变更',
+        name: 'desktop-analyzer',
+        team_name: 'v053-release-audit',
+      },
+      timestamp: 1000,
+    }
+    const directLaunch: UIMessage = {
+      id: 'direct-agent-tool',
+      type: 'tool_use',
+      toolName: 'Agent',
+      toolUseId: 'direct-agent-tool',
+      input: { description: '检查普通 SubAgent 路径' },
+      timestamp: 1001,
+    }
+    const buildMainModel = (messages: UIMessage[]) => buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages,
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    const teamOnly = buildMainModel([teamLaunch])
+    expect(hasVisibleSessionActivity(teamOnly)).toBe(false)
+    expect(teamOnly.sections.team.rows).toEqual([])
+
+    const guardedTeamInputs = buildSessionActivityModel({
+      sessionId: 'session-1',
+      messages: [teamLaunch],
+      tasks: [],
+      teamTasks: [task({ id: 'team-task', subject: 'Shared Team DAG' })],
+      teamMembers: [{ agentId: 'desktop-analyzer@v053-release-audit', role: 'reviewer', status: 'running' }],
+      includeTeamActivity: false,
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+    expect(hasVisibleSessionActivity(guardedTeamInputs)).toBe(false)
+    expect(guardedTeamInputs.sections.tasks.rows).toEqual([])
+    expect(guardedTeamInputs.sections.team.rows).toEqual([])
+
+    const withDirectSubagent = buildMainModel([teamLaunch, directLaunch])
+    expect(getVisibleActivitySections(withDirectSubagent).map(section => section.id)).toEqual(['subagents'])
+    expect(withDirectSubagent.sections.subagents.rows).toEqual([
+      expect.objectContaining({ id: 'direct-agent-tool', label: '检查普通 SubAgent 路径' }),
+    ])
+  })
+
+  it('waits for a pending Agent input to finish before projecting an unknown owner', () => {
+    const buildMainModel = (message: UIMessage) => buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages: [message],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+    const partialAgent: UIMessage = {
+      id: 'streaming-agent-tool',
+      type: 'tool_use',
+      toolName: 'Agent',
+      toolUseId: 'streaming-agent-tool',
+      input: { description: '正在流式解析任务' },
+      timestamp: 1000,
+      isPending: true,
+      partialInput: '{"description":"正在流式解析任务","name":',
+    }
+
+    expect(hasVisibleSessionActivity(buildMainModel(partialAgent))).toBe(false)
+
+    const completedDirectAgent = buildMainModel({
+      ...partialAgent,
+      input: { description: '正在流式解析任务' },
+      isPending: false,
+      partialInput: undefined,
+    })
+    expect(completedDirectAgent.sections.subagents.rows).toEqual([
+      expect.objectContaining({
+        id: 'streaming-agent-tool',
+        label: '正在流式解析任务',
+        status: 'running',
+      }),
+    ])
+  })
+
+  it('uses the durable Team window to classify name-only Agent launches in both directions', () => {
+    const messages: UIMessage[] = [
+      {
+        id: 'create-tool',
+        type: 'tool_use',
+        toolName: 'TeamCreate',
+        toolUseId: 'create-tool',
+        input: { team_name: 'durable-team' },
+        timestamp: 100,
+      },
+      {
+        id: 'create-result',
+        type: 'tool_result',
+        toolUseId: 'create-tool',
+        content: { success: true, team_name: 'durable-team' },
+        isError: false,
+        timestamp: 101,
+      },
+      {
+        id: 'window-member',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'window-member',
+        input: { name: 'reviewer', description: 'Team member from durable scope' },
+        timestamp: 150,
+        isPending: false,
+      },
+      {
+        id: 'window-direct',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'window-direct',
+        input: { description: 'Unnamed direct Agent inside Team scope' },
+        timestamp: 160,
+        isPending: false,
+      },
+      {
+        id: 'post-window-direct',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'post-window-direct',
+        input: { name: 'standalone-reviewer', description: 'Named direct Agent after Team scope' },
+        timestamp: 250,
+        isPending: false,
+      },
+      {
+        id: 'explicit-team-member',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'explicit-team-member',
+        input: {
+          name: 'explicit-reviewer',
+          team_name: 'archived-team',
+          description: 'Explicit Team member outside durable scope',
+        },
+        timestamp: 260,
+        isPending: false,
+      },
+    ]
+
+    const model = buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages,
+      teamTaskWindows: [{ startedAt: 100, endedAt: 200 }],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(model.sections.subagents.rows).toEqual([
+      expect.objectContaining({
+        id: 'window-direct',
+        label: 'Unnamed direct Agent inside Team scope',
+      }),
+      expect.objectContaining({
+        id: 'post-window-direct',
+        label: 'Named direct Agent after Team scope',
+      }),
+    ])
+    expect(model.sections.team.rows).toEqual([])
+  })
+
+  it('does not classify a named direct Agent as a teammate after TeamCreate fails', () => {
+    const createTool: UIMessage = {
+      id: 'create-tool',
+      type: 'tool_use',
+      toolName: 'TeamCreate',
+      toolUseId: 'create-tool',
+      input: { team_name: 'review-team' },
+      timestamp: 100,
+    }
+    const namedAgent: UIMessage = {
+      id: 'named-agent-tool',
+      type: 'tool_use',
+      toolName: 'Agent',
+      toolUseId: 'named-agent-tool',
+      input: { name: 'reviewer', description: 'Review independently' },
+      timestamp: 200,
+    }
+    const buildMainModel = (success: boolean, agentResult?: UIMessage) => buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages: [
+        createTool,
+        {
+          id: 'create-result',
+          type: 'tool_result',
+          toolUseId: 'create-tool',
+          content: { success, team_name: 'review-team' },
+          isError: false,
+          timestamp: 101,
+        },
+        namedAgent,
+        ...(agentResult ? [agentResult] : []),
+      ],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(buildMainModel(false).sections.subagents.rows).toEqual([
+      expect.objectContaining({
+        id: 'named-agent-tool',
+        label: 'Review independently',
+      }),
+    ])
+    expect(hasVisibleSessionActivity(buildMainModel(true))).toBe(false)
+
+    const completedTeammate = buildMainModel(true, {
+      id: 'named-agent-result',
+      type: 'tool_result',
+      toolUseId: 'named-agent-tool',
+      content: { status: 'teammate_spawned', name: 'reviewer', team_name: 'review-team' },
+      isError: false,
+      timestamp: 201,
+    })
+    expect(hasVisibleSessionActivity(completedTeammate)).toBe(false)
+  })
+
+  it('lets a durable Team end close task scope when TeamDelete is absent from history', () => {
+    const messages: UIMessage[] = [
+      {
+        id: 'create-tool', type: 'tool_use', toolName: 'TeamCreate', toolUseId: 'create',
+        input: { team_name: 'audit-team' }, timestamp: 100,
+      },
+      {
+        id: 'create-result', type: 'tool_result', toolUseId: 'create',
+        content: { success: true }, isError: false, timestamp: 101,
+      },
+      {
+        id: 'team-task', type: 'tool_use', toolName: 'TaskCreate', toolUseId: 'team-task',
+        input: { subject: 'Shared Team task' }, timestamp: 150,
+      },
+      {
+        id: 'main-task', type: 'tool_use', toolName: 'TaskCreate', toolUseId: 'main-task',
+        input: { subject: 'Lead follow-up task' }, timestamp: 250,
+      },
+    ]
+
+    const model = buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages,
+      teamTaskWindows: [{ startedAt: 100, endedAt: 200 }],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(model.sections.tasks.rows.map(row => row.label)).toEqual(['Lead follow-up task'])
+  })
+
+  it('uses a newer durable Team window after an older explicit TeamDelete', () => {
+    const messages: UIMessage[] = [
+      {
+        id: 'old-delete', type: 'tool_use', toolName: 'TeamDelete', toolUseId: 'old-delete',
+        input: { team_name: 'old-team' }, timestamp: 90,
+      },
+      {
+        id: 'old-delete-result', type: 'tool_result', toolUseId: 'old-delete',
+        content: { success: true }, isError: false, timestamp: 91,
+      },
+      {
+        id: 'team-task', type: 'tool_use', toolName: 'TaskCreate', toolUseId: 'team-task',
+        input: { subject: 'Compacted Team task' }, timestamp: 150,
+      },
+      {
+        id: 'main-task', type: 'tool_use', toolName: 'TaskCreate', toolUseId: 'main-task',
+        input: { subject: 'After compacted Team' }, timestamp: 250,
+      },
+    ]
+
+    const model = buildMainSessionActivityModel({
+      sessionId: 'session-1',
+      messages,
+      teamTaskWindows: [{ startedAt: 100, endedAt: 200 }],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(model.sections.tasks.rows.map(row => row.label)).toEqual(['After compacted Team'])
+  })
+
   it('uses successful Team lifecycle results to hide implicit member spawns without hiding ordinary Agents', () => {
     const model = buildSessionActivityModel({
       sessionId: 'session-1',
@@ -877,6 +1179,55 @@ describe('buildSessionActivityModel', () => {
       }),
     ])
     expect(model.badgeCount).toBe(1)
+  })
+
+  it('does not add rows for TaskCreate calls that were cancelled or blocked', () => {
+    const cancelled = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."
+    const model = buildSessionActivityModel({
+      sessionId: 'session-1',
+      messages: [
+        ...['脚手架', '数据层', '3D 场景'].map((subject, index) => ({
+          id: `task-create-${index}`,
+          type: 'tool_use' as const,
+          toolName: 'TaskCreate',
+          toolUseId: `task-create-call-${index}`,
+          input: { subject, description: `完成${subject}` },
+          timestamp: 1000 + index,
+        })),
+        {
+          id: 'task-create-result-0',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-0',
+          content: 'Task #1 created successfully: 脚手架',
+          isError: false,
+          timestamp: 1010,
+        },
+        {
+          id: 'task-create-result-1',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-1',
+          content: cancelled,
+          isError: true,
+          timestamp: 1011,
+        },
+        {
+          id: 'task-create-result-2',
+          type: 'tool_result',
+          toolUseId: 'task-create-call-2',
+          content: 'TaskCreated hook blocked: subject must reference a ticket',
+          isError: true,
+          timestamp: 1012,
+        },
+      ],
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+    })
+
+    expect(model.sections.tasks.rows).toEqual([
+      expect.objectContaining({ id: '1', label: '脚手架', status: 'pending' }),
+    ])
   })
 
   it('does not let a stale live task list regress a successful TaskUpdate', () => {
@@ -2536,5 +2887,111 @@ describe('workflow section', () => {
   it('shows the workflow above the individual subagents it spawned', () => {
     const order = getVisibleActivitySections(build()).map((section) => section.id)
     expect(order).toEqual(['workflow'])
+  })
+})
+
+describe('getMainSessionActivityModel', () => {
+  // The tab bar and the session page both derive the on-screen session's model
+  // from the same store state, each rebuilding its own arrays and sets. The
+  // model walks the whole transcript, so the second caller reuses the first.
+  const todoMessages: UIMessage[] = [{
+    id: 'todo-1',
+    type: 'tool_use',
+    toolName: 'TodoWrite',
+    toolUseId: 'todo-1',
+    input: { todos: [{ content: 'Add vehicle 401', status: 'in_progress' }] },
+    timestamp: 1,
+  }]
+  const runningTask = background({ taskId: 'bg-1' })
+  const input = (overrides: Partial<Parameters<typeof getMainSessionActivityModel>[0]> = {}) => ({
+    sessionId: 'session-1',
+    messages: todoMessages,
+    tasks: [],
+    teamTaskWindows: [{ startedAt: 10, endedAt: 20 }],
+    completedAndDismissed: false,
+    isForegroundTurnActive: true,
+    backgroundTasks: [runningTask],
+    dismissedBackgroundTaskKeys: new Set<string>(),
+    agentNotifications: [],
+    workflowRuns: [],
+    ...overrides,
+  })
+
+  it('reuses the model for the same state passed through freshly built arrays and sets', () => {
+    const first = getMainSessionActivityModel(input())
+    const second = getMainSessionActivityModel(input())
+    expect(second).toBe(first)
+    expect(second).toEqual(buildMainSessionActivityModel(input()))
+  })
+
+  it.each([
+    ['the transcript', { messages: [...todoMessages] }],
+    ['the session', { sessionId: 'session-2' }],
+    ['a background task', { backgroundTasks: [background({ taskId: 'bg-1', status: 'completed' })] }],
+    ['a dismissed task', { dismissedBackgroundTaskKeys: new Set([createBackgroundTaskDismissKey(runningTask)]) }],
+    ['the turn state', { isForegroundTurnActive: false }],
+    ['when a team window ends', { teamTaskWindows: [{ startedAt: 10 }] }],
+    ['when a team window starts', { teamTaskWindows: [{ startedAt: 11, endedAt: 20 }] }],
+    ['an agent notification', { agentNotifications: [notification({})] }],
+    ['the workflow runs', {
+      workflowRuns: [{
+        taskId: 'w1',
+        sessionId: 'session-1',
+        workflowName: 'vehicle-sweep',
+        status: 'running',
+        startedAt: 0,
+        updatedAt: 0,
+        agentCount: 1,
+        totalTokens: 0,
+        toolCalls: 0,
+        progress: [{ type: 'workflow_agent', index: 1, label: 'check vehicle 401', state: 'progress', phaseIndex: 0, agentId: 'a1' }],
+      } as unknown as WorkflowRun],
+    }],
+    ['the CLI tasks', { tasks: [task({ status: 'in_progress' })] }],
+    ['the dismissal of finished tasks', { completedAndDismissed: true }],
+    ['the delegated sessions', { delegatedSessions: [{ key: 'batch:a', sessionId: 'child-a', title: 'Review', status: 'running' as const }] }],
+  ])('rebuilds when %s changes', (_label, change) => {
+    const first = getMainSessionActivityModel(input())
+    const next = getMainSessionActivityModel(input(change))
+    expect(next).not.toBe(first)
+    expect(next).toEqual(buildMainSessionActivityModel(input(change)))
+  })
+})
+
+describe('delegated sessions', () => {
+  const base = {
+    sessionId: 'parent',
+    messages: [],
+    tasks: [],
+    completedAndDismissed: false,
+    backgroundTasks: [],
+    agentNotifications: [],
+  }
+
+  it('lists them after SubAgents and lets running or waiting ones open the rail', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      delegatedSessions: [
+        { key: 'b:sec', sessionId: 'child-sec', title: 'Security review', status: 'running', modelLabel: 'MiniMax · M3.1' },
+        { key: 'b:ux', sessionId: 'child-ux', title: 'UX review', status: 'queued' },
+        { key: 'b:perf', sessionId: 'child-perf', title: 'Performance review', status: 'completed' },
+        { key: 'b:new', title: 'Not started yet', status: 'review' },
+      ],
+    })
+    expect(hasVisibleSessionActivity(model)).toBe(true)
+    expect(getVisibleActivitySections(model).map(section => section.id)).toEqual(['sessions'])
+    expect(model.sections.sessions.rows.map(row => [row.label, row.status, row.openable])).toEqual([
+      ['Security review', 'running', true],
+      ['UX review', 'pending', true],
+      ['Performance review', 'completed', true],
+      ['Not started yet', 'pending', false],
+    ])
+    expect(model.badgeCount).toBe(3)
+  })
+
+  it('adds nothing for a session that never delegated', () => {
+    const model = buildMainSessionActivityModel({ ...base, delegatedSessions: [] })
+    expect(hasVisibleSessionActivity(model)).toBe(false)
+    expect(model.badgeCount).toBe(0)
   })
 })

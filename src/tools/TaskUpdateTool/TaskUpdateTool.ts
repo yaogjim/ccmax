@@ -1,5 +1,7 @@
 import { feature } from 'bun:bundle'
 import { z } from 'zod/v4'
+import { isTeamExecutionApproved, readTeamPlan } from '../../utils/swarm/teamPlanStore.js'
+import { isValidTeamFile, readTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { buildTool, type ToolDef } from '../../Tool.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
@@ -8,22 +10,23 @@ import {
   getTaskCompletedHookMessage,
 } from '../../utils/hooks.js'
 import { lazySchema } from '../../utils/lazySchema.js'
+import { getAgentProfile } from '../../utils/agentProfile.js'
 import {
-  blockTask,
-  deleteTask,
+  deleteTaskWithCommit,
   getTask,
   getTaskListId,
   isTodoV2Enabled,
   listTasks,
-  type TaskStatus,
+  type Task,
   TaskStatusSchema,
-  updateTask,
+  updateTaskAtomically,
 } from '../../utils/tasks.js'
 import {
   getAgentId,
   getAgentName,
   getTeammateColor,
   getTeamName,
+  isTeammate,
 } from '../../utils/teammate.js'
 import { writeToMailbox } from '../../utils/teammateMailbox.js'
 import { VERIFICATION_AGENT_TYPE } from '../AgentTool/constants.js'
@@ -79,6 +82,8 @@ const outputSchema = lazySchema(() =>
       })
       .optional(),
     verificationNudgeNeeded: z.boolean().optional(),
+    taskListMutationAt: z.string().optional(),
+    taskListMutationRevision: z.number().int().nonnegative().optional(),
   }),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
@@ -93,7 +98,9 @@ export const TaskUpdateTool = buildTool({
     return DESCRIPTION
   },
   async prompt() {
-    return PROMPT
+    return getAgentProfile() === 'lean'
+      ? 'Update a task by taskId. Read its latest state first. Set in_progress when starting and completed only when fully done and verified; leave incomplete or blocked work in_progress. Use deleted to remove an obsolete task. You may also edit details and dependencies. Metadata is merged; null deletes a key.'
+      : PROMPT
   },
   get inputSchema(): InputSchema {
     return inputSchema()
@@ -144,6 +151,13 @@ export const TaskUpdateTool = buildTool({
 
     // Check if task exists
     const existingTask = await getTask(taskListId, taskId)
+    const teamName = getTeamName() ?? context.getAppState().teamContext?.teamName
+    if (teamName && (status === 'in_progress' || status === 'completed')) {
+      const plan = await readTeamPlan(teamName)
+      if (plan && !await isTeamExecutionApproved(teamName, owner ?? existingTask?.owner)) {
+        return { data: { success: false, taskId, updatedFields: [], error: 'The team is awaiting human review. Submit the plan with TeamPlan and wait for approval before executing tasks.' } }
+      }
+    }
     if (!existingTask) {
       return {
         data: {
@@ -155,64 +169,62 @@ export const TaskUpdateTool = buildTool({
       }
     }
 
-    const updatedFields: string[] = []
-
-    // Update basic fields if provided and different from current value
-    const updates: {
-      subject?: string
-      description?: string
-      activeForm?: string
-      status?: TaskStatus
-      owner?: string
-      metadata?: Record<string, unknown>
-    } = {}
-    if (subject !== undefined && subject !== existingTask.subject) {
-      updates.subject = subject
-      updatedFields.push('subject')
-    }
-    if (description !== undefined && description !== existingTask.description) {
-      updates.description = description
-      updatedFields.push('description')
-    }
-    if (activeForm !== undefined && activeForm !== existingTask.activeForm) {
-      updates.activeForm = activeForm
-      updatedFields.push('activeForm')
-    }
-    if (owner !== undefined && owner !== existingTask.owner) {
-      updates.owner = owner
-      updatedFields.push('owner')
-    }
-    // Auto-set owner when a teammate marks a task as in_progress without
-    // explicitly providing an owner. This ensures the task list can match
-    // todo items to teammates for showing activity status.
+    // An assignment wakes only the named teammate. Accepting an invented
+    // name strands work in an inbox nobody reads while its dependents wait.
+    // Historical attribution and unchanged orphan assignments remain editable.
     if (
-      isAgentSwarmsEnabled() &&
-      status === 'in_progress' &&
-      owner === undefined &&
-      !existingTask.owner
+      teamName && owner && owner !== existingTask.owner &&
+      status !== 'deleted' && (status ?? existingTask.status) !== 'completed'
     ) {
-      const agentName = getAgentName()
-      if (agentName) {
-        updates.owner = agentName
-        updatedFields.push('owner')
-      }
-    }
-    if (metadata !== undefined) {
-      const merged = { ...(existingTask.metadata ?? {}) }
-      for (const [key, value] of Object.entries(metadata)) {
-        if (value === null) {
-          delete merged[key]
-        } else {
-          merged[key] = value
+      const storedTeam = await readTeamFileAsync(teamName)
+      const team = isValidTeamFile(storedTeam) ? storedTeam : null
+      const onRoster = owner === 'team-lead' ||
+        team?.members.some(member => member.name === owner) ||
+        Object.values(context.getAppState().teamContext?.teammates ?? {})
+          .some(member => member.name === owner)
+      if (team && !onRoster) {
+        const plan = await readTeamPlan(teamName).catch(() => null)
+        const staged = plan && ['draft', 'review_pending', 'launching'].includes(plan.state) &&
+          plan.members.some(member => member.name === owner)
+        if (!staged) {
+          return { data: { success: false, taskId, updatedFields: [], error: `No teammate named '${owner}' is currently on team '${teamName}'. Assign an existing teammate or ask the lead to spawn one first.` } }
         }
       }
-      updates.metadata = merged
-      updatedFields.push('metadata')
     }
+
+    // A teammate cannot start or finish a task ahead of the tasks it waits on;
+    // without this the list's dependencies are only a suggestion, and a member
+    // marks its blocked task in progress while the work it needs is unwritten.
+    // The lead is not held to it: it coordinates, and may decide a dependency
+    // no longer matters.
+    if (
+      isTeammate() &&
+      (status === 'in_progress' || status === 'completed') &&
+      status !== existingTask.status &&
+      existingTask.blockedBy.length > 0
+    ) {
+      const unresolved = new Set(
+        (await listTasks(taskListId)).filter(task => task.status !== 'completed').map(task => task.id),
+      )
+      const waitingOn = existingTask.blockedBy.filter(id => unresolved.has(id))
+      if (waitingOn.length > 0) {
+        return {
+          data: {
+            success: false,
+            taskId,
+            updatedFields: [],
+            error: `Task #${taskId} waits on ${waitingOn.map(id => `#${id}`).join(', ')}, not completed yet. Do not work on it or change its status until then; TaskList shows which of your tasks are ready.`,
+          },
+        }
+      }
+    }
+
+    const updatedFields: string[] = []
     if (status !== undefined) {
       // Handle deletion - delete the task file and return early
       if (status === 'deleted') {
-        const deleted = await deleteTask(taskListId, taskId)
+        const deletion = await deleteTaskWithCommit(taskListId, taskId)
+        const deleted = deletion.deleted
         return {
           data: {
             success: deleted,
@@ -222,11 +234,15 @@ export const TaskUpdateTool = buildTool({
             statusChange: deleted
               ? { from: existingTask.status, to: 'deleted' }
               : undefined,
+            taskListMutationAt: deletion.committedAt,
+            taskListMutationRevision: deletion.revision,
           },
         }
       }
 
-      // For regular status updates, validate and apply if different
+      // For regular status updates, run completion hooks before the atomic
+      // commit. The commit re-reads the task so stale ownership decisions are
+      // never carried across this asynchronous hook boundary.
       if (status !== existingTask.status) {
         // Run TaskCompleted hooks when marking a task as completed
         if (status === 'completed') {
@@ -264,29 +280,101 @@ export const TaskUpdateTool = buildTool({
           }
         }
 
-        updates.status = status
-        updatedFields.push('status')
       }
     }
 
-    if (Object.keys(updates).length > 0) {
-      await updateTask(taskListId, taskId, updates)
+    // A teammate that batches several small tasks closed at once never passes
+    // through `in_progress`, so those tasks used to finish with no owner at all
+    // and the workbench could only report them as done by nobody. `getAgentName`
+    // is undefined on the lead's main thread, so a lead closing out someone
+    // else's task still cannot take credit for it.
+    const automaticOwner = (
+      isAgentSwarmsEnabled() &&
+      (status === 'in_progress' || status === 'completed') &&
+      owner === undefined
+    ) ? getAgentName() : undefined
+    const mutation = await updateTaskAtomically(taskListId, taskId, (current) => {
+      const updates: Partial<Omit<Task, 'id'>> = {}
+      if (subject !== undefined && subject !== current.subject) updates.subject = subject
+      if (description !== undefined && description !== current.description) {
+        updates.description = description
+      }
+      if (activeForm !== undefined && activeForm !== current.activeForm) {
+        updates.activeForm = activeForm
+      }
+      if (owner !== undefined && owner !== current.owner) {
+        updates.owner = owner
+      } else if (owner === undefined && automaticOwner && !current.owner) {
+        updates.owner = automaticOwner
+      }
+      if (metadata !== undefined) {
+        const merged = { ...(current.metadata ?? {}) }
+        for (const [key, value] of Object.entries(metadata)) {
+          if (value === null) delete merged[key]
+          else merged[key] = value
+        }
+        updates.metadata = merged
+      }
+      if (status !== undefined && status !== 'deleted' && status !== current.status) {
+        updates.status = status
+      }
+      return updates
+    }, {
+      addBlocks,
+      addBlockedBy,
+    })
+    if (!mutation) {
+      return {
+        data: {
+          success: false,
+          taskId,
+          updatedFields: [],
+          error: 'Task not found',
+        },
+      }
     }
+    const committedTask = mutation.task
+    const previousTask = mutation.previous
+    if (previousTask.subject !== committedTask.subject) updatedFields.push('subject')
+    if (previousTask.description !== committedTask.description) updatedFields.push('description')
+    if (previousTask.activeForm !== committedTask.activeForm) updatedFields.push('activeForm')
+    if (previousTask.owner !== committedTask.owner) updatedFields.push('owner')
+    if (JSON.stringify(previousTask.metadata) !== JSON.stringify(committedTask.metadata)) {
+      updatedFields.push('metadata')
+    }
+    if (previousTask.status !== committedTask.status) updatedFields.push('status')
+    if (JSON.stringify(previousTask.blocks) !== JSON.stringify(committedTask.blocks)) {
+      updatedFields.push('blocks')
+    }
+    if (
+      JSON.stringify(previousTask.blockedBy) !==
+      JSON.stringify(committedTask.blockedBy)
+    ) updatedFields.push('blockedBy')
+    const statusChange = previousTask.status !== committedTask.status
+      ? { from: previousTask.status, to: committedTask.status }
+      : undefined
 
-    // Notify new owner via mailbox when ownership changes
-    if (updates.owner && isAgentSwarmsEnabled()) {
+    // Notify new owner via mailbox when ownership changes. Work that is already
+    // finished is excluded: "this is now yours" is not true of a completed task,
+    // and delivering it would wake an idle teammate for nothing.
+    if (
+      committedTask.owner &&
+      committedTask.owner !== previousTask.owner &&
+      committedTask.status !== 'completed' &&
+      isAgentSwarmsEnabled()
+    ) {
       const senderName = getAgentName() || 'team-lead'
       const senderColor = getTeammateColor()
       const assignmentMessage = JSON.stringify({
         type: 'task_assignment',
         taskId,
-        subject: existingTask.subject,
-        description: existingTask.description,
+        subject: committedTask.subject,
+        description: committedTask.description,
         assignedBy: senderName,
         timestamp: new Date().toISOString(),
       })
       await writeToMailbox(
-        updates.owner,
+        committedTask.owner,
         {
           from: senderName,
           text: assignmentMessage,
@@ -295,32 +383,6 @@ export const TaskUpdateTool = buildTool({
         },
         taskListId,
       )
-    }
-
-    // Add blocks if provided and not already present
-    if (addBlocks && addBlocks.length > 0) {
-      const newBlocks = addBlocks.filter(
-        id => !existingTask.blocks.includes(id),
-      )
-      for (const blockId of newBlocks) {
-        await blockTask(taskListId, taskId, blockId)
-      }
-      if (newBlocks.length > 0) {
-        updatedFields.push('blocks')
-      }
-    }
-
-    // Add blockedBy if provided and not already present (reverse: the blocker blocks this task)
-    if (addBlockedBy && addBlockedBy.length > 0) {
-      const newBlockedBy = addBlockedBy.filter(
-        id => !existingTask.blockedBy.includes(id),
-      )
-      for (const blockerId of newBlockedBy) {
-        await blockTask(taskListId, blockerId, taskId)
-      }
-      if (newBlockedBy.length > 0) {
-        updatedFields.push('blockedBy')
-      }
     }
 
     // Structural verification nudge: if the main-thread agent just closed
@@ -335,7 +397,7 @@ export const TaskUpdateTool = buildTool({
       feature('VERIFICATION_AGENT') &&
       getFeatureValue_CACHED_MAY_BE_STALE('tengu_hive_evidence', false) &&
       !context.agentId &&
-      updates.status === 'completed'
+      statusChange?.to === 'completed'
     ) {
       const allTasks = await listTasks(taskListId)
       const allDone = allTasks.every(t => t.status === 'completed')
@@ -353,11 +415,10 @@ export const TaskUpdateTool = buildTool({
         success: true,
         taskId,
         updatedFields,
-        statusChange:
-          updates.status !== undefined
-            ? { from: existingTask.status, to: updates.status }
-            : undefined,
+        statusChange,
         verificationNudgeNeeded,
+        taskListMutationAt: mutation.committedAt,
+        taskListMutationRevision: mutation.revision,
       },
     }
   },
@@ -393,7 +454,7 @@ export const TaskUpdateTool = buildTool({
         '\n\nTask completed. Call TaskList now to find your next available task or see if your work unblocked others.'
     }
 
-    if (verificationNudgeNeeded) {
+    if (verificationNudgeNeeded && getAgentProfile() !== 'lean') {
       resultContent += `\n\nNOTE: You just closed out 3+ tasks and none of them was a verification step. Before writing your final summary, spawn the verification agent (subagent_type="${VERIFICATION_AGENT_TYPE}"). You cannot self-assign PARTIAL by listing caveats in your summary — only the verifier issues a verdict.`
     }
 

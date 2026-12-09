@@ -3,15 +3,21 @@ import type { TaskSummaryItem, UIMessage } from '../../types/chat'
 import type { CLITask, TaskStatus } from '../../types/cliTask'
 import type { TeamMember } from '../../types/team'
 import {
+  EMPTY_TEAM_LIFECYCLE_CURSOR,
+  isTeamLifecycleScopedAt,
+  updateTeamLifecycleCursor,
+} from '../../lib/teamLifecycleScope'
+import {
   createBackgroundTaskDismissKey,
   isVisibleSessionBackgroundTask,
 } from '../../lib/backgroundTasks'
 import { toAgentIdRef } from '../../api/subagents'
-import type { WorkflowAgentEvent, WorkflowRun } from '../../types/workflow'
+import { isUncertainRunningWorkflow, type WorkflowAgentEvent, type WorkflowRun } from '../../types/workflow'
+import type { DelegatedSessionRow } from '../sessionDelegation/sessionDelegationModel'
 
 export type ActivityStatus = TaskStatus | BackgroundAgentTask['status'] | TeamMember['status']
 
-export type ActivitySectionId = 'output' | 'tasks' | 'team' | 'workflow' | 'backgroundTasks' | 'subagents' | 'sources'
+export type ActivitySectionId = 'output' | 'tasks' | 'team' | 'workflow' | 'backgroundTasks' | 'subagents' | 'sessions' | 'sources'
 
 export type ActivityRow = {
   id: string
@@ -45,6 +51,8 @@ export type ActivityRow = {
   usage?: BackgroundAgentTaskUsage
   updatedAt?: number | string
   member?: TeamMember
+  /** A session this run delegated through CreateSessions. */
+  delegatedSession?: DelegatedSessionRow
   taskHistory?: {
     completed: number
     total: number
@@ -96,9 +104,19 @@ export type BuildSessionActivityModelInput = {
   dismissedBackgroundTaskKeys?: Set<string>
   agentNotifications: AgentTaskNotification[]
   teamMembers?: TeamMember[]
+  /** AgentTeam has its own strip/workbench in a main session. Set false at
+   * that ownership boundary so transcript spawn rows cannot affect Activity. */
+  includeTeamActivity?: boolean
   /** Live workflow runs for this session, newest first. */
   workflowRuns?: WorkflowRun[]
+  /** Sessions this run delegated, from the collaboration snapshot. */
+  delegatedSessions?: DelegatedSessionRow[]
 }
+
+export type BuildMainSessionActivityModelInput = Omit<
+  BuildSessionActivityModelInput,
+  'runScope' | 'taskScope' | 'teamTasks' | 'teamMembers' | 'includeTeamActivity'
+>
 
 /**
  * Ordered by how directly each section answers "what is this turn doing":
@@ -111,6 +129,9 @@ export const VISIBLE_ACTIVITY_SECTION_ORDER = [
   // individual agents it spawned rather than among them.
   'workflow',
   'subagents',
+  // Delegated sessions are agents this turn handed work to, like SubAgents,
+  // but each runs as its own session with its own model.
+  'sessions',
   'team',
   'backgroundTasks',
   'sources',
@@ -125,6 +146,7 @@ const SECTION_META: Record<ActivitySectionId, Pick<ActivitySection, 'title' | 'e
   workflow: { title: 'Workflow', emptyLabel: 'No workflow running' },
   backgroundTasks: { title: 'Background Tasks', emptyLabel: 'No background tasks' },
   subagents: { title: 'SubAgents', emptyLabel: 'No SubAgents' },
+  sessions: { title: 'Delegated sessions', emptyLabel: 'No delegated sessions' },
   sources: { title: 'Sources', emptyLabel: 'No sources' },
 }
 
@@ -136,6 +158,7 @@ function createEmptySections(): Record<ActivitySectionId, ActivitySection> {
     workflow: createSection('workflow'),
     backgroundTasks: createSection('backgroundTasks'),
     subagents: createSection('subagents'),
+    sessions: createSection('sessions'),
     sources: createSection('sources'),
   }
 }
@@ -351,16 +374,6 @@ function projectMessagesToRun(messages: UIMessage[], runScope: 'session' | 'agen
   return runScope === 'agent' ? messages : messages.filter(keepSessionRunMessage)
 }
 
-function isWithinTeamTaskWindow(
-  timestamp: number,
-  windows: Array<{ startedAt: number; endedAt?: number }>,
-): boolean {
-  return windows.some((window) => (
-    timestamp >= window.startedAt &&
-    (window.endedAt === undefined || timestamp <= window.endedAt)
-  ))
-}
-
 function explicitSuccessFlag(value: unknown): boolean | undefined {
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -401,14 +414,24 @@ function projectMessagesToTaskScope(
 
   const sharedTaskToolUseIds = new Set<string>()
   const resultsByToolUseId = collectToolResults(messages)
-  let transcriptTeamActive: boolean | undefined
+  let transcriptTeamCursor = EMPTY_TEAM_LIFECYCLE_CURSOR
   for (const message of messages) {
     if (taskScope === 'team-session' && message.type === 'tool_use') {
       const lifecycleSucceeded = teamLifecycleSucceeded(
         resultsByToolUseId.get(message.toolUseId),
       )
-      if (message.toolName === 'TeamCreate' && lifecycleSucceeded) transcriptTeamActive = true
-      if (message.toolName === 'TeamDelete' && lifecycleSucceeded) transcriptTeamActive = false
+      if (message.toolName === 'TeamCreate' && lifecycleSucceeded) {
+        transcriptTeamCursor = updateTeamLifecycleCursor(
+          true,
+          message.timestamp,
+        )
+      }
+      if (message.toolName === 'TeamDelete' && lifecycleSucceeded) {
+        transcriptTeamCursor = updateTeamLifecycleCursor(
+          false,
+          message.timestamp,
+        )
+      }
     }
     if (
       message.type === 'tool_use' &&
@@ -416,9 +439,11 @@ function projectMessagesToTaskScope(
       (
         taskScope === 'team' ||
         (
-          transcriptTeamActive === undefined
-            ? isWithinTeamTaskWindow(message.timestamp, teamTaskWindows)
-            : transcriptTeamActive
+          isTeamLifecycleScopedAt(
+            message.timestamp,
+            transcriptTeamCursor,
+            teamTaskWindows,
+          )
         )
       )
     ) {
@@ -627,6 +652,7 @@ function updatedActiveTeamName(
   if (!output) return undefined
 
   if (toolCall.toolName === 'TeamCreate') {
+    if (output.success === false) return undefined
     return stringField(output, 'team_name') || undefined
   }
   if (toolCall.toolName === 'TeamDelete' && output.success === true) {
@@ -644,25 +670,30 @@ function teamSpawnIdentity(
   toolCall: Extract<UIMessage, { type: 'tool_use' }>,
   result: Extract<UIMessage, { type: 'tool_result' }> | undefined,
   activeTeamName: string | undefined,
+  teamScoped: boolean,
 ): TeamSpawnIdentity | null {
   const input = isRecordValue(toolCall.input) ? toolCall.input : {}
   const inputMemberName = stringField(input, 'name')
-  if (!inputMemberName) return null
-
   const inputTeamName = stringField(input, 'team_name')
-  if (inputTeamName || activeTeamName) {
+  if (inputMemberName && (inputTeamName || teamScoped)) {
     return {
       memberName: inputMemberName,
-      teamName: inputTeamName || activeTeamName,
+      ...((inputTeamName || (teamScoped && activeTeamName))
+        ? { teamName: inputTeamName || activeTeamName }
+        : {}),
     }
   }
 
   const output = parseToolResultRecord(result)
   if (stringField(output ?? {}, 'status') === 'teammate_spawned') {
+    const memberName = stringField(output ?? {}, 'name') || inputMemberName
+    if (!memberName) return null
     const outputTeamName = stringField(output ?? {}, 'team_name')
     return {
-      memberName: stringField(output ?? {}, 'name') || inputMemberName,
-      ...(outputTeamName ? { teamName: outputTeamName } : {}),
+      memberName,
+      ...((outputTeamName || activeTeamName)
+        ? { teamName: outputTeamName || activeTeamName }
+        : {}),
     }
   }
 
@@ -681,7 +712,10 @@ function teamSpawnIdentity(
   }
 }
 
-function buildAgentRowsFromMessages(messages: UIMessage[]): ActivityRow[] {
+function buildAgentRowsFromMessages(
+  messages: UIMessage[],
+  teamTaskWindows: Array<{ startedAt: number; endedAt?: number }>,
+): ActivityRow[] {
   const resultsByToolUseId = new Map<string, Extract<UIMessage, { type: 'tool_result' }>>()
   const toolCallsByToolUseId = new Map<string, Extract<UIMessage, { type: 'tool_use' }>>()
   for (const message of messages) {
@@ -694,6 +728,7 @@ function buildAgentRowsFromMessages(messages: UIMessage[]): ActivityRow[] {
 
   const rows: ActivityRow[] = []
   let activeTeamName: string | undefined
+  let transcriptTeamCursor = EMPTY_TEAM_LIFECYCLE_CURSOR
   for (const message of messages) {
     if (message.type === 'tool_result') {
       const toolCall = toolCallsByToolUseId.get(message.toolUseId)
@@ -703,11 +738,32 @@ function buildAgentRowsFromMessages(messages: UIMessage[]): ActivityRow[] {
       }
       continue
     }
-    if (message.type !== 'tool_use' || message.toolName !== 'Agent') continue
+    if (message.type !== 'tool_use') continue
 
     const result = resultsByToolUseId.get(message.toolUseId)
+    const lifecycleSucceeded = teamLifecycleSucceeded(result)
+    if (message.toolName === 'TeamCreate' && lifecycleSucceeded) {
+      transcriptTeamCursor = updateTeamLifecycleCursor(true, message.timestamp)
+    } else if (message.toolName === 'TeamDelete' && lifecycleSucceeded) {
+      transcriptTeamCursor = updateTeamLifecycleCursor(false, message.timestamp)
+    }
+    if (message.toolName !== 'Agent') continue
+
     const resultText = result ? stripAgentMetadata(extractTextContent(result.content)) : ''
-    const teamIdentity = teamSpawnIdentity(message, result, activeTeamName)
+    const teamIdentity = teamSpawnIdentity(
+      message,
+      result,
+      activeTeamName,
+      isTeamLifecycleScopedAt(
+        message.timestamp,
+        transcriptTeamCursor,
+        teamTaskWindows,
+      ),
+    )
+    // Agent inputs stream before their ownership fields. Until the input is
+    // complete, treating an unknown owner as direct makes Team members flash
+    // through the main session's SubAgents section.
+    if (message.isPending && !teamIdentity) continue
     if (teamIdentity) {
       rows.push({
         id: message.toolUseId,
@@ -765,8 +821,11 @@ function buildTaskRowsFromTaskTools(
     if (message.type !== 'tool_use') continue
 
     if (message.toolName === 'TaskCreate') {
+      const toolResult = resultsByToolUseId.get(message.toolUseId)
+      // 被中断取消或被 TaskCreated hook 拦下的 TaskCreate 没有建出任务，不能按调用序号补一行
+      if (toolResult?.isError) continue
       const input = isRecordValue(message.input) ? message.input : {}
-      const result = parseCreatedTaskResult(resultsByToolUseId.get(message.toolUseId)?.content)
+      const result = parseCreatedTaskResult(toolResult?.content)
       const taskId = result?.id || stringField(input, 'taskId') || stringField(input, 'id') || `${createIndex + 1}`
       const row = buildTaskToolRow(taskId, input, createIndex, result)
       rowsByTaskId.set(taskId, row)
@@ -1032,6 +1091,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
     agentsByPhase.set(phaseIndex, bucket)
   }
 
+  const uncertain = isUncertainRunningWorkflow(run)
   const rows: ActivityRow[] = []
   for (const [phaseIndex, title] of [...phaseTitles.entries()].sort(([a], [b]) => a - b)) {
     const agents = (agentsByPhase.get(phaseIndex) ?? [])
@@ -1051,7 +1111,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
       id: `${run.taskId}-phase-${phaseIndex}`,
       section: 'workflow',
       label: groupLabel,
-      status: workflowPhaseStatus(agents),
+      status: workflowPhaseStatus(agents, uncertain),
       groupProgress: { done, total: agents.length },
       workflowName: run.workflowName,
       openable: false,
@@ -1062,7 +1122,7 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
         id: `${run.taskId}-agent-${agent.index}`,
         section: 'workflow',
         label: agent.label,
-        status: workflowAgentStatus(agent),
+        status: workflowAgentStatus(agent, uncertain),
         cached: agent.cached,
         group: groupLabel,
         summary: agent.resultPreview,
@@ -1078,19 +1138,27 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
   return rows
 }
 
-function workflowAgentStatus(agent: WorkflowAgentEvent): ActivityStatus {
+function workflowAgentStatus(
+  agent: WorkflowAgentEvent,
+  uncertain = false,
+): ActivityStatus {
   if (agent.state === 'done') return 'completed'
   if (agent.state === 'error') return 'failed'
+  if (uncertain) return 'idle'
   if (agent.state === 'progress') return 'running'
   return 'pending'
 }
 
-function workflowPhaseStatus(agents: WorkflowAgentEvent[]): ActivityStatus {
-  if (agents.length === 0) return 'pending'
-  if (agents.some(agent => agent.state === 'progress')) return 'running'
+function workflowPhaseStatus(
+  agents: WorkflowAgentEvent[],
+  uncertain = false,
+): ActivityStatus {
+  if (agents.length === 0) return uncertain ? 'idle' : 'pending'
   if (agents.every(agent => agent.state === 'done' || agent.state === 'error')) {
     return agents.some(agent => agent.state === 'error') ? 'failed' : 'completed'
   }
+  if (uncertain) return 'idle'
+  if (agents.some(agent => agent.state === 'progress')) return 'running'
   return agents.some(agent => agent.state === 'done' || agent.state === 'error')
     ? 'running'
     : 'pending'
@@ -1107,9 +1175,41 @@ function buildOutputRow(key: string, outputFile: string): ActivityRow {
   }
 }
 
+function delegatedSessionActivityStatus(row: DelegatedSessionRow): ActivityStatus {
+  switch (row.status) {
+    case 'running':
+      return 'running'
+    case 'idle':
+      return 'idle'
+    case 'completed':
+      return 'completed'
+    case 'failed':
+      return 'failed'
+    // Not started, queued, waiting on input or paused: each waits on something.
+    case 'review':
+    case 'launching':
+    case 'queued':
+    case 'blocked':
+    case 'paused':
+      return 'pending'
+  }
+}
+
+function buildDelegatedSessionRow(session: DelegatedSessionRow): ActivityRow {
+  return {
+    id: `session:${session.key}`,
+    section: 'sessions',
+    label: session.title,
+    status: delegatedSessionActivityStatus(session),
+    delegatedSession: session,
+    openable: Boolean(session.sessionId),
+  }
+}
+
 export function buildSessionActivityModel(input: BuildSessionActivityModelInput): SessionActivityModel {
   const sections = createEmptySections()
   let badgeCount = 0
+  const includeTeamActivity = input.includeTeamActivity !== false
   const runMessages = projectMessagesToRun(input.messages ?? [], input.runScope ?? 'session')
   const runTaskRows = buildTaskRowsFromMessages(
     runMessages,
@@ -1120,7 +1220,9 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
   const settledRunTaskRows = input.isForegroundTurnActive === false
     ? sealUnfinishedTaskRows(runTaskRows)
     : runTaskRows
-  const teamTaskRows = input.teamTasks?.map(buildTeamTaskRow) ?? []
+  const teamTaskRows = includeTeamActivity
+    ? input.teamTasks?.map(buildTeamTaskRow) ?? []
+    : []
   sections.tasks.rows = [...settledRunTaskRows, ...teamTaskRows]
   for (const row of sections.tasks.rows) {
     if (isBadgeStatus(row.status)) {
@@ -1137,8 +1239,10 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     }
   }
 
-  for (const member of input.teamMembers ?? []) {
-    sections.team.rows.push(buildTeamRow(member))
+  if (includeTeamActivity) {
+    for (const member of input.teamMembers ?? []) {
+      sections.team.rows.push(buildTeamRow(member))
+    }
   }
 
   const subagentRowsByKey = new Map<string, ActivityRow>()
@@ -1149,7 +1253,6 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
   const dismissedNotificationTaskIds = new Set<string>()
   const visibleBackgroundTaskIds = new Set<string>()
   const hiddenChildTaskIds = new Set<string>()
-
   const knownTeamMemberNames = new Set(
     (input.teamMembers ?? []).flatMap((member) => [
       member.name,
@@ -1157,8 +1260,9 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     ]).filter((name): name is string => Boolean(name)),
   )
   const teamLaunchRowsByMember = new Map<string, ActivityRow>()
-  for (const row of buildAgentRowsFromMessages(runMessages)) {
+  for (const row of buildAgentRowsFromMessages(runMessages, input.teamTaskWindows ?? [])) {
     if (row.section === 'team') {
+      if (!includeTeamActivity) continue
       if (row.teamMemberName && knownTeamMemberNames.has(row.teamMemberName)) continue
       const key = row.teamName && row.teamMemberName
         ? `${row.teamName}:${row.teamMemberName}`
@@ -1259,9 +1363,112 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     }
   }
 
+  sections.sessions.rows = (input.delegatedSessions ?? []).map(buildDelegatedSessionRow)
+  for (const row of sections.sessions.rows) {
+    if (isBadgeStatus(row.status)) {
+      badgeCount += 1
+    }
+  }
+
   return {
     sessionId: input.sessionId,
     badgeCount,
     sections,
   }
+}
+
+/**
+ * Main-session Activity is the lead agent's run projection. AgentTeam owns a
+ * separate strip/workbench, so its shared DAG, roster and launch rows cannot
+ * enter this model or affect the toolbar badge/auto-open state.
+ */
+export function buildMainSessionActivityModel(
+  input: BuildMainSessionActivityModelInput,
+): SessionActivityModel {
+  return buildSessionActivityModel({
+    ...input,
+    runScope: 'session',
+    taskScope: 'team-session',
+    includeTeamActivity: false,
+  })
+}
+
+function sameItems<T>(a: readonly T[] | undefined, b: readonly T[] | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((item, index) => item === b[index])
+}
+
+function sameKeys(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  for (const key of a) if (!b.has(key)) return false
+  return true
+}
+
+function sameWindows(
+  a: BuildMainSessionActivityModelInput['teamTaskWindows'],
+  b: BuildMainSessionActivityModelInput['teamTaskWindows'],
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((window, index) => (
+    window.startedAt === b[index]!.startedAt && window.endedAt === b[index]!.endedAt
+  ))
+}
+
+// Every input field must be compared below; a new field fails to type-check
+// here until it is, instead of being silently served from a stale model.
+const COMPARED_MAIN_SESSION_ACTIVITY_INPUTS = {
+  sessionId: true,
+  messages: true,
+  completedAndDismissed: true,
+  isForegroundTurnActive: true,
+  tasks: true,
+  backgroundTasks: true,
+  agentNotifications: true,
+  workflowRuns: true,
+  dismissedBackgroundTaskKeys: true,
+  teamTaskWindows: true,
+  delegatedSessions: true,
+} as const satisfies Record<keyof BuildMainSessionActivityModelInput, true>
+void COMPARED_MAIN_SESSION_ACTIVITY_INPUTS
+
+function sameMainSessionActivityInput(
+  a: BuildMainSessionActivityModelInput,
+  b: BuildMainSessionActivityModelInput,
+): boolean {
+  return a.sessionId === b.sessionId &&
+    a.messages === b.messages &&
+    a.completedAndDismissed === b.completedAndDismissed &&
+    Boolean(a.isForegroundTurnActive) === Boolean(b.isForegroundTurnActive) &&
+    sameItems(a.tasks, b.tasks) &&
+    sameItems(a.backgroundTasks, b.backgroundTasks) &&
+    sameItems(a.agentNotifications, b.agentNotifications) &&
+    sameItems(a.workflowRuns, b.workflowRuns) &&
+    sameKeys(a.dismissedBackgroundTaskKeys, b.dismissedBackgroundTaskKeys) &&
+    sameWindows(a.teamTaskWindows, b.teamTaskWindows) &&
+    sameItems(a.delegatedSessions, b.delegatedSessions)
+}
+
+let lastMainSessionActivity: {
+  input: BuildMainSessionActivityModelInput
+  model: SessionActivityModel
+} | null = null
+
+/**
+ * `buildMainSessionActivityModel` for the session on screen, shared by the tab
+ * bar and the session page. The model walks the whole transcript, and both of
+ * them derive it for the same session from the same store state, so the second
+ * caller reuses the first one's result. Inputs are compared by identity, item
+ * by item, because each caller rebuilds its arrays and sets from that state.
+ */
+export function getMainSessionActivityModel(
+  input: BuildMainSessionActivityModelInput,
+): SessionActivityModel {
+  const last = lastMainSessionActivity
+  if (last && sameMainSessionActivityInput(last.input, input)) return last.model
+  const model = buildMainSessionActivityModel(input)
+  lastMainSessionActivity = { input, model }
+  return model
 }

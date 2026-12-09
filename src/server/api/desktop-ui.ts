@@ -3,6 +3,8 @@
  *
  * GET  /api/desktop-ui/preferences          — read cc-haha UI preferences
  * PUT  /api/desktop-ui/preferences/sidebar  — persist sidebar project preferences
+ * PUT  /api/desktop-ui/preferences/project-display-name — set or reset one project display name
+ * GET  /api/desktop-ui/preferences/profile  — read profile identity and inline avatar
  * PUT  /api/desktop-ui/preferences/profile  — persist local profile preferences
  * GET  /api/desktop-ui/preferences/pet      — read only desktop pet preferences
  * PUT  /api/desktop-ui/preferences/pet      — patch desktop pet preferences
@@ -46,6 +48,19 @@ export async function handleDesktopUiApi(
       })
     }
 
+    if (detail === 'project-directories') {
+      if (req.method === 'GET') return Response.json(await desktopUiPreferencesService.getProjectDirectories(url.searchParams.get('workDir'), { createProject: url.searchParams.get('createProject') === 'true' }))
+      if (req.method !== 'PUT') throw methodNotAllowed(req.method)
+      return Response.json({ ok: true, ...await desktopUiPreferencesService.updateProjectDirectories(await parseJsonBody(req)) })
+    }
+
+    if (detail === 'project-display-name') {
+      if (req.method !== 'PUT') throw methodNotAllowed(req.method)
+      const body = await parseJsonBody(req)
+      const update = await desktopUiPreferencesService.updateProjectDisplayName(body)
+      return Response.json({ ok: true, ...update })
+    }
+
     if (detail === 'pet') {
       if (req.method === 'GET') {
         const result = await desktopUiPreferencesService.readPreferences()
@@ -66,10 +81,33 @@ export async function handleDesktopUiApi(
       })
     }
 
+    if (detail === 'usage-widget') {
+      if (req.method === 'GET') {
+        const result = await desktopUiPreferencesService.readPreferences()
+        return Response.json({
+          exists: result.exists,
+          usageWidget: result.preferences.usageWidget,
+        })
+      }
+      if (req.method !== 'PUT') throw methodNotAllowed(req.method)
+      const body = await parseJsonBody(req)
+      const preferences = await desktopUiPreferencesService.updateUsageWidgetPreferences(body)
+      return Response.json({
+        ok: true,
+        preferences,
+        usageWidget: preferences.usageWidget,
+      })
+    }
+
     if (detail === 'profile') {
       const action = segments[4]
 
       if (action === undefined) {
+        if (req.method === 'GET') {
+          return Response.json({ profile: await desktopUiPreferencesService.readProfileSummary() }, {
+            headers: { 'Cache-Control': 'no-store' },
+          })
+        }
         if (req.method !== 'PUT') throw methodNotAllowed(req.method)
         const body = await parseJsonBody(req)
         return Response.json({

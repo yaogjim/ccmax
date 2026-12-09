@@ -1,3 +1,5 @@
+import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
+import { waitForWhatsAppCredsSave } from './session.js'
 /**
  * WhatsApp Adapter for Claude Code Desktop
  *
@@ -12,7 +14,6 @@ import {
 } from '@whiskeysockets/baileys'
 import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
-import { enqueue } from '../common/chat-queue.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImHelp,
@@ -26,8 +27,10 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
+import { syncImPermissionState } from '../common/permission-sync.js'
+import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
-import { restoreStoredSessionBinding } from '../common/session-recovery.js'
+import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
@@ -62,7 +65,7 @@ if (!hasWhatsAppAuth(authDir)) {
 const bridge = new WsBridge(config.serverUrl, 'whatsapp')
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore()
-const { httpClient, defaultWorkDir } = createAdapterClient(config, config.whatsapp)
+const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.whatsapp)
 const attachmentStore = new AttachmentStore()
 attachmentStore.gc().catch((err) => {
   console.warn('[WhatsApp] AttachmentStore.gc failed:', err instanceof Error ? err.message : err)
@@ -81,6 +84,21 @@ const pendingProjectSelection = new Map<string, boolean>()
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const pendingPermissions = new Map<string, Set<string>>()
 const imageWatchers = new Map<string, ImageBlockWatcher>()
+
+const sessionSelectionController = new SessionSelectionController({
+  httpClient,
+  bridge,
+  sessionStore,
+  sendNotice: async (chatId, text) => { await sendWhatsAppText(chatId, text) },
+  onServerMessage: handleServerMessage,
+  clearTransientState: clearTransientChatState,
+  clearProjectSelection: (chatId) => { pendingProjectSelection.delete(chatId) },
+  isBusy: (chatId) => {
+    const runtime = getRuntimeState(chatId)
+    return runtime.state !== 'idle' || runtime.pendingPermissionCount > 0
+      || (pendingPermissions.get(chatId)?.size ?? 0) > 0
+  },
+})
 
 type ChatRuntimeState = {
   state: 'idle' | 'thinking' | 'streaming' | 'tool_executing' | 'permission_pending'
@@ -149,7 +167,7 @@ async function handlePermissionDecision(chatId: string, decision: PermissionDeci
   )
 }
 
-async function ensureExistingSession(chatId: string): Promise<{ sessionId: string; workDir: string } | null> {
+async function ensureExistingSession(chatId: string): Promise<SessionRestoreResult> {
   return await restoreStoredSessionBinding({
     chatId,
     bridge,
@@ -162,8 +180,10 @@ async function ensureExistingSession(chatId: string): Promise<{ sessionId: strin
 }
 
 async function buildStatusText(chatId: string): Promise<string> {
-  const stored = await ensureExistingSession(chatId)
-  if (!stored) return formatImStatus(null)
+  const result = await ensureExistingSession(chatId)
+  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
+  if (result.status === 'missing') return formatImStatus(null)
+  const stored = result.session
 
   const runtime = getRuntimeState(chatId)
   let projectName = path.basename(stored.workDir) || stored.workDir
@@ -189,8 +209,12 @@ async function buildStatusText(chatId: string): Promise<string> {
 }
 
 async function ensureSession(chatId: string): Promise<boolean> {
-  const stored = await ensureExistingSession(chatId)
-  if (stored) return true
+  const result = await ensureExistingSession(chatId)
+  if (result.status === 'restored') return true
+  if (result.status === 'unavailable') {
+    await sendWhatsAppText(chatId, SESSION_RECONNECT_NOTICE)
+    return false
+  }
 
   const workDir = defaultWorkDir
   if (workDir) {
@@ -202,6 +226,7 @@ async function ensureSession(chatId: string): Promise<boolean> {
 }
 
 async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+  sessionSelectionController.clear(chatId)
   try {
     bridge.resetSession(chatId)
     const sessionId = await httpClient.createSession(workDir)
@@ -221,6 +246,7 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
+  sessionSelectionController.clear(chatId)
   try {
     const projects = await httpClient.listRecentProjects()
     if (projects.length === 0) {
@@ -270,10 +296,12 @@ async function flushAccumulatedText(chatId: string): Promise<void> {
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
   const runtime = getRuntimeState(chatId)
+  if (syncImPermissionState(chatId, msg, runtime, pendingPermissions)) return
 
   switch (msg.type) {
     case 'connected':
       break
+
 
     case 'status':
       runtime.state = msg.state
@@ -364,6 +392,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 }
 
 async function startNewSession(chatId: string, query?: string): Promise<void> {
+  sessionSelectionController.clear(chatId)
   bridge.resetSession(chatId)
   sessionStore.delete(chatId)
   accumulatedText.delete(chatId)
@@ -410,6 +439,7 @@ async function routeUserMessage(
   displayName: string,
   text: string,
   attachments: AttachmentRef[],
+  loadAttachments?: () => Promise<AttachmentRef[]>,
 ): Promise<void> {
   if (!isAllowedUser('whatsapp', userId)) {
     const success = attachments.length === 0
@@ -424,7 +454,9 @@ async function routeUserMessage(
     return
   }
 
-  enqueue(chatId, async () => {
+  return enqueue(chatId, async () => {
+    if (loadAttachments) attachments = await loadAttachments()
+    if (!text.trim() && attachments.length === 0) return
     const command = text.trim()
     if (command === '/start' || command === '/help') {
       await sendHelp(chatId)
@@ -439,9 +471,9 @@ async function routeUserMessage(
       return
     }
     if (command === '/stop') {
-      const stored = await ensureExistingSession(chatId)
-      if (!stored) {
-        await sendWhatsAppText(chatId, formatImStatus(null))
+      const result = await ensureExistingSession(chatId)
+      if (result.status !== 'restored') {
+        await sendWhatsAppText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
         return
       }
       bridge.sendStopGeneration(chatId)
@@ -453,13 +485,14 @@ async function routeUserMessage(
       return
     }
     if (command === '/clear') {
-      const stored = await ensureExistingSession(chatId)
-      if (!stored) {
-        await sendWhatsAppText(chatId, formatImStatus(null))
+      const result = await ensureExistingSession(chatId)
+      if (result.status !== 'restored') {
+        await sendWhatsAppText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
         return
       }
       clearTransientChatState(chatId)
       const sent = bridge.sendUserMessage(chatId, '/clear')
+      if (sent) getRuntimeState(chatId).state = 'thinking'
       await sendWhatsAppText(chatId, sent ? '已清空当前会话上下文。' : '无法发送 /clear，请先发送 /new 重新连接会话。')
       return
     }
@@ -472,7 +505,9 @@ async function routeUserMessage(
       return
     }
 
-    if (pendingProjectSelection.has(chatId)) {
+    if (attachments.length === 0 && await sessionSelectionController.handleInput(chatId, command)) return
+
+    if (attachments.length === 0 && pendingProjectSelection.has(chatId)) {
       if (text.trim()) await startNewSession(chatId, text.trim())
       return
     }
@@ -482,6 +517,7 @@ async function routeUserMessage(
     const effective = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
     if (!effective && attachments.length === 0) return
     const sent = bridge.sendUserMessage(chatId, effective, attachments.length ? attachments : undefined)
+    if (sent) getRuntimeState(chatId).state = 'thinking'
     if (!sent) {
       await sendWhatsAppText(chatId, '消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     }
@@ -550,35 +586,43 @@ async function handleIncomingMessage(message: proto.IWebMessageInfo): Promise<vo
   if (!dedup.tryRecord(`${chatId}:${messageId}`)) return
 
   const text = extractText(message.message as proto.IMessage | undefined)
-  const { attachments, rejections } = await collectAttachments(message, chatId)
-  for (const rejection of rejections) {
-    await sendWhatsAppText(chatId, rejection).catch(() => {})
-  }
-  if (!text.trim() && attachments.length === 0) return
-
-  await sock.readMessages([{ remoteJid: chatId, id: messageId, fromMe: false }]).catch(() => {})
-  await sock.sendPresenceUpdate('composing', chatId).catch(() => {})
   await routeUserMessage(
     chatId,
     chatId,
     message.pushName || chatId,
     text,
-    attachments,
+    [],
+    async () => {
+      const { attachments, rejections } = await collectAttachments(message, chatId)
+      for (const rejection of rejections) await sendWhatsAppText(chatId, rejection).catch(() => {})
+      await sock.readMessages([{ remoteJid: chatId, id: messageId, fromMe: false }]).catch(() => {})
+      await sock.sendPresenceUpdate('composing', chatId).catch(() => {})
+      return attachments
+    },
   )
 }
 
+export function useWhatsAppSocket(socket: WhatsAppSocket): void {
+  sock = socket
+  media = new WhatsAppMediaService(sock, attachmentStore)
+}
+
 async function startSocket(): Promise<void> {
+  if (shuttingDown || adapterMigrationLifecycle.isQuiescing) return
   if (reconnectTimer) {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
-  sock = await createWhatsAppSocket({ authDir })
-  media = new WhatsAppMediaService(sock, attachmentStore)
+  useWhatsAppSocket(await createWhatsAppSocket({ authDir }))
+  if (shuttingDown || adapterMigrationLifecycle.isQuiescing) {
+    closeWhatsAppSocket(sock, 'data migration')
+    return
+  }
 
   sock.ev.on('messages.upsert', ({ type, messages }) => {
-    if (type !== 'notify') return
+    if (type !== 'notify' || adapterMigrationLifecycle.isQuiescing) return
     for (const message of messages) {
-      void handleIncomingMessage(message)
+      void adapterMigrationLifecycle.track(handleIncomingMessage(message))
     }
   })
 
@@ -599,13 +643,14 @@ async function startSocket(): Promise<void> {
 }
 
 function scheduleReconnect(): void {
+  if (shuttingDown || adapterMigrationLifecycle.isQuiescing) return
   if (reconnectTimer) return
   const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** reconnectAttempts)
   reconnectAttempts += 1
   console.warn(`[WhatsApp] Connection closed. Reconnecting in ${delay}ms...`)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
-    startSocket().catch((err) => {
+    adapterMigrationLifecycle.track(startSocket()).catch((err) => {
       console.error('[WhatsApp] Reconnect failed:', err instanceof Error ? err.message : err)
       scheduleReconnect()
     })
@@ -617,14 +662,16 @@ console.log(`[WhatsApp] Server: ${config.serverUrl}`)
 console.log(`[WhatsApp] Auth dir: ${authDir}`)
 console.log(`[WhatsApp] Allowed users: ${config.whatsapp.allowedUsers.length === 0 ? 'paired users only' : config.whatsapp.allowedUsers.join(', ')}`)
 
-await startSocket()
+if (import.meta.main || process.argv.includes('--whatsapp')) await startSocket()
 
-process.on('SIGINT', () => {
+if (import.meta.main || process.argv.includes('--whatsapp')) registerAdapterShutdown(async () => {
   console.log('[WhatsApp] Shutting down...')
   shuttingDown = true
   if (reconnectTimer) clearTimeout(reconnectTimer)
   closeWhatsAppSocket(sock, 'SIGINT')
   bridge.destroy()
   dedup.destroy()
-  process.exit(0)
+  await waitForWhatsAppCredsSave(authDir)
 })
+
+export { bridge, dedup, sessionStore, sessionSelectionController, handleServerMessage, getRuntimeState, clearTransientChatState, createSessionForChat, showProjectPicker, routeUserMessage, handleIncomingMessage, startNewSession }

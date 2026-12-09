@@ -8,6 +8,7 @@ import {
   hasAnthropicCompatibleThirdPartyConfig,
   isFirstPartyAnthropicBaseUrl,
 } from './model/providers.js'
+import { getCanonicalName } from './model/model.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { isEnvTruthy } from './envUtils.js'
 import type { EffortLevel as RuntimeEffortLevel } from 'src/entrypoints/sdk/runtimeTypes.js'
@@ -15,6 +16,11 @@ import {
   getOpenAIModelCatalogEntry,
   isOpenAIResponsesModel,
 } from 'src/services/openaiAuth/models.js'
+import { GROK_MODEL_CATALOG, getGrokRuntimeModelCatalog } from 'src/services/grokAuth/models.js'
+import {
+  resolveConfiguredEffortSetting,
+} from '../shared/modelReasoning.js'
+import { readProviderEnv } from './model/providerEnvScope.js'
 
 export type EffortLevel = RuntimeEffortLevel | 'xhigh'
 
@@ -39,6 +45,18 @@ function shouldTrustBuiltInClaudeCapabilityList(): boolean {
   )
 }
 
+function getGrokCatalogEntry(model: string): (typeof GROK_MODEL_CATALOG)[number] | undefined {
+  const normalized = model.trim().toLowerCase()
+  // The live `/v1/models` feed is authoritative; the bundled entries are only a
+  // fallback. Without this, a Grok model newer than this build matches no entry
+  // and falls through to the Claude heuristics below, which report it as
+  // effort-incapable and silently strip the parameter.
+  return (
+    getGrokRuntimeModelCatalog().find((entry) => entry.value === normalized) ??
+    GROK_MODEL_CATALOG.find((entry) => entry.value === normalized)
+  )
+}
+
 // @[MODEL LAUNCH]: Add the new model to the allowlist if it supports the effort parameter.
 export function modelSupportsEffort(model: string): boolean {
   const m = model.toLowerCase()
@@ -52,14 +70,23 @@ export function modelSupportsEffort(model: string): boolean {
   if (isOpenAIResponsesModel(model)) {
     return true
   }
+  const grokEntry = getGrokCatalogEntry(model)
+  if (grokEntry) {
+    return grokEntry.supportsReasoningEffort !== false
+  }
+  // Restored official sessions can start before discovery completes. Preserve
+  // their selected effort until actual Grok metadata can constrain it.
+  if (isEnvTruthy(readProviderEnv('CC_HAHA_GROK_OAUTH_PROVIDER'))) return true
   // Supported by a subset of Claude 4 models
   if (shouldTrustBuiltInClaudeCapabilityList() && (
     m.includes('opus-4-6') ||
     m.includes('opus-4-7') ||
+    m.includes('opus-5') ||
     m.includes('opus-4-8') ||
     m.includes('opus-4-5') ||
     m.includes('sonnet-4-6') ||
     m.includes('sonnet-5') ||
+    m.includes('haiku-5') ||
     m.includes('fable-5') ||
     m.includes('mythos-5') ||
     m.includes('mythos-preview')
@@ -94,11 +121,18 @@ export function modelSupportsXHighEffort(model: string): boolean {
     const entry = getOpenAIModelCatalogEntry(model)
     return entry?.supportedReasoningEfforts.includes('xhigh') ?? true
   }
+  const grokEntry = getGrokCatalogEntry(model)
+  if (grokEntry) {
+    return grokEntry.reasoningEfforts?.includes('xhigh') ?? false
+  }
+  if (isEnvTruthy(readProviderEnv('CC_HAHA_GROK_OAUTH_PROVIDER'))) return true
   const m = model.toLowerCase()
   return shouldTrustBuiltInClaudeCapabilityList() && (
     m.includes('opus-4-7') ||
+    m.includes('opus-5') ||
     m.includes('opus-4-8') ||
     m.includes('sonnet-5') ||
+    m.includes('haiku-5') ||
     m.includes('fable-5') ||
     m.includes('mythos-5')
   )
@@ -114,13 +148,20 @@ export function modelSupportsMaxEffort(model: string): boolean {
     const entry = getOpenAIModelCatalogEntry(model)
     return entry?.supportedReasoningEfforts.includes('max') ?? true
   }
+  const grokEntry = getGrokCatalogEntry(model)
+  if (grokEntry) {
+    return grokEntry.reasoningEfforts?.includes('max') ?? false
+  }
+  if (isEnvTruthy(readProviderEnv('CC_HAHA_GROK_OAUTH_PROVIDER'))) return true
   const m = model.toLowerCase()
   if (shouldTrustBuiltInClaudeCapabilityList() && (
     m.includes('opus-4-6') ||
     m.includes('opus-4-7') ||
+    m.includes('opus-5') ||
     m.includes('opus-4-8') ||
     m.includes('sonnet-4-6') ||
     m.includes('sonnet-5') ||
+    m.includes('haiku-5') ||
     m.includes('fable-5') ||
     m.includes('mythos-5') ||
     m.includes('mythos-preview')
@@ -186,9 +227,12 @@ export function toPersistableEffort(
 }
 
 export function getInitialEffortSetting(): EffortLevel | undefined {
-  // toPersistableEffort filters 'max' for non-ants on read, so a manually
-  // edited settings.json doesn't leak session-scoped max into a fresh session.
-  return toPersistableEffort(getInitialSettings().effortLevel)
+  // resolveConfiguredEffortSetting filters external 'max' on effortLevel while
+  // keeping 'xhigh'/'max' persisted via cc-haha's `effort` field deterministic.
+  return resolveConfiguredEffortSetting(
+    getInitialSettings() as { effort?: unknown; effortLevel?: unknown },
+    { allowAntMaxEffortLevel: process.env.USER_TYPE === 'ant' },
+  )
 }
 
 /**
@@ -405,6 +449,18 @@ export function getDefaultEffortForModel(
   // IMPORTANT: Do not change the default effort level without notifying
   // the model launch DRI and research. Default effort is a sensitive setting
   // that can greatly affect model quality and bashing.
+
+  // Claude Code runs Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 at medium; the
+  // API default for Sonnet 5.5 and Fable 5.2 is high, so it must be sent explicitly.
+  const canonicalModel = getCanonicalName(model)
+  if (
+    canonicalModel === 'claude-fable-5-2' ||
+    canonicalModel === 'claude-opus-5-5' ||
+    canonicalModel === 'claude-sonnet-5-5' ||
+    canonicalModel === 'claude-haiku-5-5'
+  ) {
+    return 'medium'
+  }
 
   // Default effort on Opus 4.7 to medium for Pro.
   // Max/Team also get medium when the tengu_grey_step2 config is enabled.

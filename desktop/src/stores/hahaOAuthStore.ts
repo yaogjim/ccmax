@@ -2,6 +2,10 @@
 
 import { create } from 'zustand'
 import { hahaOAuthApi, type HahaOAuthStatus } from '../api/hahaOAuth'
+import { CLAUDE_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
+import { useProviderStore } from './providerStore'
+import { useSettingsStore } from './settingsStore'
+import { useUsageSummaryStore } from './usageSummaryStore'
 
 const POLL_INTERVAL_MS = 2_000
 
@@ -29,8 +33,29 @@ export const useHahaOAuthStore = create<HahaOAuthState>((set, get) => {
 
     fetchStatus: async () => {
       try {
+        const previous = get().status
         const status = await hahaOAuthApi.status()
         set({ status, error: null })
+        const accountChanged = previous !== null && (
+          previous.loggedIn !== status.loggedIn ||
+          (previous.loggedIn && status.loggedIn && previous.subscriptionType !== status.subscriptionType)
+        )
+        if (accountChanged) {
+          useProviderStore.getState().clearOfficialCatalog(CLAUDE_OFFICIAL_PROVIDER_ID)
+        }
+        if (
+          status.loggedIn &&
+          (
+            previous?.loggedIn !== true ||
+            previous.expiresAt !== status.expiresAt ||
+            previous.subscriptionType !== status.subscriptionType
+          )
+        ) {
+          await useSettingsStore.getState().fetchAll()
+        }
+        if (previous !== null && previous.loggedIn !== status.loggedIn) {
+          void useUsageSummaryStore.getState().fetchSummary({ force: true })
+        }
       } catch (err) {
         set({ error: err instanceof Error ? err.message : String(err) })
       }
@@ -57,6 +82,8 @@ export const useHahaOAuthStore = create<HahaOAuthState>((set, get) => {
       try {
         await hahaOAuthApi.logout()
         set({ status: { loggedIn: false }, isLoading: false })
+        useProviderStore.getState().clearOfficialCatalog(CLAUDE_OFFICIAL_PROVIDER_ID)
+        void useUsageSummaryStore.getState().fetchSummary({ force: true })
       } catch (err) {
         set({
           isLoading: false,

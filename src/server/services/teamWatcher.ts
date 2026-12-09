@@ -10,6 +10,8 @@
  *   - team_deleted  : a previously-seen team directory disappears
  */
 
+import { readTeamPlan } from '../../utils/swarm/teamPlanStore.js'
+import { readMemberFailure } from '../../utils/swarm/turnFailure.js'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
@@ -21,6 +23,11 @@ import {
   teamService,
   type TeamService,
 } from './teamService.js'
+import {
+  addAntigravitySwarmChangeListener,
+  listRememberedAntigravitySwarmSessions,
+  readAntigravitySwarmSnapshot,
+} from './antigravitySwarmAdapter.js'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -30,6 +37,7 @@ function getTeamsDir(): string {
 }
 
 type WatchedTeamIdentity = {
+  teamName: string
   incarnationId: string
   createdAt: number
   leadSessionId?: string
@@ -40,10 +48,13 @@ type WatchedTeamIdentity = {
 export class TeamWatcher {
   private intervalId: ReturnType<typeof setInterval> | null = null
   private checkPromise: Promise<void> | null = null
+  private lastPlanRevisions = new Map<string, string>()
   private lastSnapshots = new Map<string, string>() // teamName -> raw config JSON
   private lastWorkbenchFingerprints = new Map<string, string>()
   private lastLeadSessionIds = new Map<string, string>()
   private lastTeamIdentities = new Map<string, WatchedTeamIdentity>()
+  private lastAntigravitySwarms = new Map<string, { version: string; identity: WatchedTeamIdentity }>()
+  private disposeAntigravitySwarmListener: (() => void) | null = null
 
   constructor(
     private readonly emit: (message: ServerMessage, leadSessionId?: string) => void = (message, leadSessionId) => {
@@ -65,6 +76,9 @@ export class TeamWatcher {
     // Run an initial check immediately, then start the interval
     void this.scheduleCheck()
     this.intervalId = setInterval(() => void this.scheduleCheck(), intervalMs)
+    this.disposeAntigravitySwarmListener ??= addAntigravitySwarmChangeListener(() => {
+      void this.scheduleCheck()
+    })
   }
 
   /** Stop polling. */
@@ -73,6 +87,13 @@ export class TeamWatcher {
       clearInterval(this.intervalId)
       this.intervalId = null
     }
+    this.disposeAntigravitySwarmListener?.()
+    this.disposeAntigravitySwarmListener = null
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.stop()
+    await this.checkPromise
   }
 
   /** Visible for testing -- force a single poll cycle. */
@@ -82,10 +103,12 @@ export class TeamWatcher {
 
   /** Clear internal snapshot state (useful in tests). */
   reset(): void {
+    this.lastPlanRevisions.clear()
     this.lastSnapshots.clear()
     this.lastWorkbenchFingerprints.clear()
     this.lastLeadSessionIds.clear()
     this.lastTeamIdentities.clear()
+    this.lastAntigravitySwarms.clear()
   }
 
   // ── Core polling logic ─────────────────────────────────────────────────
@@ -100,6 +123,47 @@ export class TeamWatcher {
   }
 
   private async check(): Promise<void> {
+    await this.checkClaudeTeams()
+    await this.checkAntigravitySwarms()
+  }
+
+  private async checkAntigravitySwarms(): Promise<void> {
+    const remembered = listRememberedAntigravitySwarmSessions()
+    const activeNativeIds = new Set(remembered.map((entry) => entry.nativeSessionId))
+    for (const nativeId of this.lastAntigravitySwarms.keys()) {
+      if (!activeNativeIds.has(nativeId)) {
+        this.lastAntigravitySwarms.delete(nativeId)
+      }
+    }
+    if (remembered.length === 0) return
+
+    for (const { nativeSessionId, sessionId } of remembered) {
+      let snapshot
+      try {
+        snapshot = await readAntigravitySwarmSnapshot(nativeSessionId, { leadSessionId: sessionId })
+      } catch {
+        continue
+      }
+      if (!snapshot) continue
+
+      const identity: WatchedTeamIdentity = {
+        teamName: snapshot.team.name,
+        incarnationId: snapshot.team.incarnationId,
+        createdAt: snapshot.team.createdAt,
+        leadSessionId: sessionId,
+      }
+      const prev = this.lastAntigravitySwarms.get(nativeSessionId)
+      if (!prev) {
+        this.lastAntigravitySwarms.set(nativeSessionId, { version: snapshot.version, identity })
+        this.broadcast({ type: 'team_created', ...identity }, sessionId)
+      } else if (prev.version !== snapshot.version) {
+        this.lastAntigravitySwarms.set(nativeSessionId, { version: snapshot.version, identity })
+        this.broadcast({ type: 'team_workbench_updated', ...identity }, sessionId)
+      }
+    }
+  }
+
+  private async checkClaudeTeams(): Promise<void> {
     const teamsDir = getTeamsDir()
 
     let entries: fs.Dirent[]
@@ -111,7 +175,7 @@ export class TeamWatcher {
       for (const [name] of this.lastSnapshots) {
         const identity = this.lastTeamIdentities.get(name)
         await this.archive.markWorkbenchArchiveDeleted(
-          name,
+          identity?.teamName ?? name,
           identity?.leadSessionId ?? this.lastLeadSessionIds.get(name),
           identity?.incarnationId,
         ).catch(() => {})
@@ -120,7 +184,8 @@ export class TeamWatcher {
           identity?.leadSessionId ?? this.lastLeadSessionIds.get(name),
         )
       }
-      this.lastSnapshots.clear()
+      this.lastPlanRevisions.clear()
+    this.lastSnapshots.clear()
       this.lastWorkbenchFingerprints.clear()
       this.lastLeadSessionIds.clear()
       this.lastTeamIdentities.clear()
@@ -142,6 +207,20 @@ export class TeamWatcher {
         // config.json not readable (missing / permissions) -- skip
         continue
       }
+
+      // plan.json changes independently of config.json while the CLI drafts a team.
+      try {
+        const plan = await readTeamPlan(teamName)
+        const config = JSON.parse(content) as { name: string; leadSessionId?: string; createdAt: number }
+        const incarnation = crypto.createHash('sha256').update(JSON.stringify([config.name, config.leadSessionId ?? '', config.createdAt])).digest('hex')
+        if (plan && plan.sessionId === config.leadSessionId && plan.incarnationId === incarnation) {
+          const fingerprint = `${plan.planId}:${plan.revision}:${plan.state}`
+          if (this.lastPlanRevisions.get(teamName) !== fingerprint) {
+            this.lastPlanRevisions.set(teamName, fingerprint)
+            this.broadcast({ type: 'team_plan_updated', teamName, sessionId: plan.sessionId, planId: plan.planId, incarnationId: plan.incarnationId, revision: plan.revision, state: plan.state }, plan.sessionId)
+          }
+        }
+      } catch { /* A malformed sidecar must not suppress normal team events. */ }
 
       const lastContent = this.lastSnapshots.get(teamName)
       const currentIdentity = this.readTeamIdentity(teamName, content)
@@ -170,7 +249,7 @@ export class TeamWatcher {
           previousIdentity.incarnationId !== currentIdentity.incarnationId
         ) {
           await this.archive.markWorkbenchArchiveDeleted(
-            teamName,
+            previousIdentity.teamName,
             previousIdentity.leadSessionId,
             previousIdentity.incarnationId,
           ).catch(() => {})
@@ -245,7 +324,7 @@ export class TeamWatcher {
         const identity = this.lastTeamIdentities.get(name)
         const leadSessionId = identity?.leadSessionId ?? this.lastLeadSessionIds.get(name)
         await this.archive.markWorkbenchArchiveDeleted(
-          name,
+          identity?.teamName ?? name,
           leadSessionId,
           identity?.incarnationId,
         ).catch(() => {})
@@ -318,14 +397,18 @@ export class TeamWatcher {
       const leadSessionId = typeof config.leadSessionId === 'string' && config.leadSessionId
         ? config.leadSessionId
         : undefined
+      const canonicalTeamName = typeof config.name === 'string' && config.name
+        ? config.name
+        : teamName
       const identity = {
+        teamName: canonicalTeamName,
         createdAt,
         ...(leadSessionId ? { leadSessionId } : {}),
       }
       return {
         ...identity,
         incarnationId: teamIncarnationId({
-          name: teamName,
+          name: canonicalTeamName,
           createdAt,
           leadSessionId,
         }),
@@ -350,12 +433,27 @@ export class TeamWatcher {
     if (!Array.isArray(members)) return []
 
     return members.map((m: Record<string, unknown>) => {
-      const status = this.deriveStatus(m.isActive as boolean | undefined)
+      const failure = readMemberFailure(m)
+      const status = failure.lastError && !failure.autoRetry
+        ? 'error'
+        : this.deriveStatus(m.isActive as boolean | undefined)
       return {
         agentId: (m.agentId as string) || '',
         role: (m.name as string) || (m.agentType as string) || 'member',
         status,
+        // Only the runner's own turn markers are cheap enough to read on every
+        // poll. Without one, say nothing so the last full team read stands. A
+        // process member whose process is gone is stopped, not idle: messaging
+        // it restarts it from its saved conversation.
+        ...(m.terminated === true
+          ? { activity: 'stopped' as const }
+          : typeof m.isActive === 'boolean'
+            ? { activity: (m.isActive ? 'active' : 'idle') as const }
+            : {}),
         currentTask: (m.currentTask as string) || undefined,
+        // Always present so a recovered member clears what the last read set.
+        lastError: failure.lastError ?? null,
+        autoRetry: failure.autoRetry ?? null,
       }
     })
   }
@@ -394,6 +492,8 @@ export class TeamWatcher {
           agentId: `${name}@${teamName}`,
           role: name,
           status: 'running', // assume running — they have an inbox
+          // An inbox proves the member exists, never that it is mid-turn.
+          activity: 'unknown',
         })
       }
 
@@ -440,9 +540,9 @@ export class TeamWatcher {
 
         for (const file of files) {
           if (!file.endsWith('.jsonl')) continue
-          const inferredName = this.extractSubagentName(
-            path.join(subagentsDir, file),
-          )
+          const filePath = path.join(subagentsDir, file)
+          const inferredName = this.extractSubagentMetadataName(filePath) ??
+            this.extractSubagentName(filePath)
           if (
             inferredName &&
             inferredName !== 'team-lead' &&
@@ -453,6 +553,7 @@ export class TeamWatcher {
               agentId: `${inferredName}@${teamName}`,
               role: inferredName,
               status: 'running',
+              activity: 'unknown',
             })
           }
         }
@@ -501,9 +602,25 @@ export class TeamWatcher {
     return members
   }
 
+  private extractSubagentMetadataName(filePath: string): string | null {
+    try {
+      const metadataPath = filePath.replace(/\.jsonl$/, '.meta.json')
+      const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf-8')) as Record<string, unknown>
+      return typeof metadata.agentType === 'string' && metadata.agentType.trim()
+        ? metadata.agentType
+        : null
+    } catch {
+      return null
+    }
+  }
+
   private extractSubagentName(filePath: string): string | null {
     try {
-      const head = fs.readFileSync(filePath, 'utf-8').slice(0, 8192)
+      const fd = fs.openSync(filePath, 'r')
+      const prefix = Buffer.allocUnsafe(8192)
+      let length: number
+      try { length = fs.readSync(fd, prefix, 0, prefix.length, 0) } finally { fs.closeSync(fd) }
+      const head = prefix.toString('utf8', 0, length)
       const lines = head.split('\n').filter((line) => line.trim().length > 0)
 
       for (const line of lines) {
@@ -520,12 +637,7 @@ export class TeamWatcher {
         }
       }
 
-      const match =
-        head.match(/"agentName"\s*:\s*"([^"]+)"/) ||
-        head.match(/"name"\s*:\s*"([^"]+)"/) ||
-        head.match(/\*\*([a-zA-Z0-9_-]+)\*\*/)
-
-      return match?.[1] ?? null
+      return null
     } catch {
       return null
     }

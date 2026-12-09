@@ -1,13 +1,16 @@
+import { ApiError } from '../api/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   memberSessionId,
+  memberReplySettlement,
   mergeMemberTranscriptDelta,
   mergeMemberTranscriptMessages,
   useTeamStore,
 } from './teamStore'
 import { registerAgentRunSession, useChatStore } from './chatStore'
 import { useTabStore } from './tabStore'
-import type { UIMessage } from '../types/chat'
+import { teamRuntimeControlKey, useTeamRuntimeControlStore } from './teamRuntimeControlStore'
+import type { TeamMemberStatus, UIMessage } from '../types/chat'
 import type { TeamWorkbenchSnapshot } from '../types/team'
 
 const {
@@ -139,6 +142,103 @@ describe('teamStore incremental transcript polling', () => {
     const merged = mergeMemberTranscriptMessages([], transcript)
 
     expect(merged.map(message => message.id)).toEqual(['server-1', 'server-2'])
+  })
+
+  it('reconciles a steered send with its mailbox echo persisted minutes later', () => {
+    // A steer sent mid-turn persists only when the member consumes its mailbox,
+    // so the durable user echo can carry a timestamp minutes after the send.
+    const existing = [
+      userMessage('durable-1', 'queued output', 900),
+      userMessage('pending-1', '改为 portal 渲染', 1_000, true),
+    ]
+    const delta = [
+      { ...userMessage('server-echo', '改为 portal 渲染', 400_000), teammateFrom: 'user' },
+    ]
+
+    const merged = mergeMemberTranscriptDelta(existing, delta)
+
+    expect(merged.map(message => message.id)).toEqual(['durable-1', 'server-echo'])
+  })
+
+  it('does not let an older identical user echo consume a newer pending send', () => {
+    const existing = [
+      userMessage('server-echo', '继续', 1_000),
+      userMessage('pending-1', '继续', 400_000, true),
+    ]
+
+    const merged = mergeMemberTranscriptDelta(existing, [])
+
+    expect(merged.map(message => message.id)).toEqual(['server-echo', 'pending-1'])
+  })
+
+  it('keeps a pending send unmatched by teammate-to-teammate rows', () => {
+    const existing = [
+      userMessage('pending-1', '重新跑一遍测试', 1_000, true),
+    ]
+    const delta = [
+      { ...userMessage('server-1', '重新跑一遍测试', 1_100), teammateFrom: 'team-lead' },
+    ]
+
+    const merged = mergeMemberTranscriptDelta(existing, delta)
+
+    expect(merged.map(message => message.id)).toEqual(['server-1', 'pending-1'])
+  })
+
+  describe('memberReplySettlement', () => {
+    function assistantText(id: string, content: string, timestamp: number): UIMessage {
+      return { id, type: 'assistant_text', content, timestamp }
+    }
+
+    function teammateUserEcho(id: string, content: string, timestamp: number): UIMessage {
+      return { id, type: 'user_text', content, timestamp, teammateFrom: 'user' }
+    }
+
+    it('settles a steered turn whose prompt persisted late as a user echo', () => {
+      const messages: UIMessage[] = [
+        teammateUserEcho('echo-1', '补一下边界钳制', 400_000),
+        assistantText('a1', '已补齐', 401_000),
+      ]
+
+      const settlement = memberReplySettlement(messages, {
+        content: '补一下边界钳制',
+        sentAt: 1_000,
+        baselineMessageKeys: new Set(),
+      })
+
+      expect(settlement.settled).toBe(true)
+      expect(settlement.promptKey).toContain('echo-1')
+    })
+
+    it('does not settle on a prompt row that predates the send', () => {
+      const messages: UIMessage[] = [
+        teammateUserEcho('echo-0', '继续', 1_000),
+        assistantText('a0', '好的', 2_000),
+      ]
+
+      const settlement = memberReplySettlement(messages, {
+        content: '继续',
+        sentAt: 400_000,
+        baselineMessageKeys: new Set(),
+      })
+
+      expect(settlement.settled).toBe(false)
+    })
+
+    it('bounds the settled turn at the next steered prompt', () => {
+      const messages: UIMessage[] = [
+        teammateUserEcho('echo-1', '第一步', 400_000),
+        teammateUserEcho('echo-2', '第二步', 500_000),
+        assistantText('a2', '完成第二步', 501_000),
+      ]
+
+      const settlement = memberReplySettlement(messages, {
+        content: '第一步',
+        sentAt: 1_000,
+        baselineMessageKeys: new Set(),
+      })
+
+      expect(settlement.settled).toBe(false)
+    })
   })
 
   it('starts the first transcript read on member selection and shares it with the mounted page', async () => {
@@ -663,6 +763,86 @@ describe('teamStore incremental transcript polling', () => {
     useTabStore.getState().closeTab('team-member:reviewer@archived-team')
   })
 
+  it('forwards per-tool durationMs from durable member transcripts into chatStore tool_result rows (#1915)', async () => {
+    getMemberTranscriptMock.mockResolvedValue({
+      messages: [
+        {
+          id: 'member-tool-calls',
+          type: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'edit-timed', name: 'Edit', input: { file_path: 'a.ts' } },
+            { type: 'tool_use', id: 'edit-denied', name: 'Edit', input: { file_path: 'b.ts' } },
+            { type: 'tool_use', id: 'edit-legacy', name: 'Edit', input: { file_path: 'c.ts' } },
+            { type: 'tool_use', id: 'edit-invalid', name: 'Edit', input: { file_path: 'd.ts' } },
+          ],
+          timestamp: '2026-08-08T00:00:01.000Z',
+        },
+        {
+          id: 'member-tr-timed',
+          type: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'edit-timed', content: 'Updated a.ts' }],
+          durationMs: 220,
+          timestamp: '2026-08-08T00:00:03.500Z',
+        },
+        {
+          id: 'member-tr-zero',
+          type: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'edit-denied', content: 'User rejected', is_error: true }],
+          durationMs: 0,
+          timestamp: '2026-08-08T00:00:05.000Z',
+        },
+        {
+          id: 'member-tr-legacy',
+          type: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'edit-legacy', content: 'Updated c.ts' }],
+          timestamp: '2026-08-08T00:00:06.000Z',
+        },
+        {
+          id: 'member-tr-invalid',
+          type: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'edit-invalid', content: 'Updated d.ts' }],
+          durationMs: -5,
+          timestamp: '2026-08-08T00:00:07.000Z',
+        },
+      ],
+      signature: 'duration-sig',
+      cursor: 'duration-cursor',
+      afterOrdinal: 4,
+    })
+    const member = {
+      agentId: 'implementer@duration-team',
+      name: 'implementer',
+      role: 'engineer',
+      status: 'completed' as const,
+    }
+    useTeamStore.setState({
+      activeTeam: {
+        name: 'duration-team',
+        leadAgentId: 'team-lead@duration-team',
+        leadSessionId: 'duration-lead-session',
+        members: [member],
+      },
+    })
+
+    const sessionId = 'team-member:implementer@duration-team'
+    useTeamStore.getState().openMemberSession(member)
+    await useTeamStore.getState().ensureMemberSession(sessionId)
+
+    const toolResults = (useChatStore.getState().sessions[sessionId]?.messages ?? []).filter(
+      (msg): msg is Extract<UIMessage, { type: 'tool_result' }> => msg.type === 'tool_result',
+    )
+    const byToolUseId = new Map(toolResults.map(msg => [msg.toolUseId, msg]))
+
+    expect(byToolUseId.get('edit-timed')?.durationMs).toBe(220)
+    expect(byToolUseId.get('edit-denied')?.durationMs).toBe(0)
+    expect(byToolUseId.get('edit-legacy')).toBeDefined()
+    expect('durationMs' in byToolUseId.get('edit-legacy')!).toBe(false)
+    expect(byToolUseId.get('edit-invalid')).toBeDefined()
+    expect('durationMs' in byToolUseId.get('edit-invalid')!).toBe(false)
+
+    useTabStore.getState().closeTab(sessionId)
+  })
+
   it('keeps concurrent direct turns active until every durable reply arrives', async () => {
     const firstDelivery = deferred<{ ok: true }>()
     const secondDelivery = deferred<{ ok: true }>()
@@ -943,6 +1123,272 @@ describe('teamStore incremental transcript polling', () => {
     }
   })
 
+  it('keeps a settled live member turn when an older terminal poll resolves', async () => {
+    const staleTerminalPoll = deferred<any>()
+    getMemberTranscriptMock
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(staleTerminalPoll.promise)
+      .mockResolvedValueOnce({
+        messages: [{
+          id: 'durable-live-answer',
+          type: 'assistant',
+          content: [{ type: 'text', text: 'Durable teammate answer' }],
+          timestamp: '2026-08-10T00:00:02.000Z',
+        }],
+      })
+    const member = {
+      agentId: 'worker@terminal-race-team',
+      name: 'worker',
+      role: 'worker',
+      status: 'running' as const,
+    }
+    const team = {
+      name: 'terminal-race-team',
+      leadSessionId: 'terminal-race-lead',
+      incarnationId: 'terminal-race-incarnation',
+      createdAt: '2026-08-10T00:00:00.000Z',
+      members: [member],
+    }
+    const sessionId = memberSessionId(member.agentId, team.incarnationId)
+    useTeamStore.setState({
+      activeTeam: team,
+      memberTeamBySession: { [sessionId]: team },
+    })
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+    const unregister = registerAgentRunSession(
+      team.leadSessionId,
+      sessionId,
+      [member.agentId],
+    )
+
+    try {
+      const pendingPoll = useTeamStore.getState().refreshMemberSession(sessionId)
+      const send = (event: Extract<import('../types/chat').ServerMessage, { type: 'agent_run_event' }>['event']) => {
+        useChatStore.getState().handleServerMessage(team.leadSessionId, {
+          type: 'agent_run_event',
+          runAgentId: 'terminal-race-worker-run',
+          streamId: 'terminal-race-stream',
+          targetAgentId: member.agentId,
+          event,
+        })
+      }
+      send({ type: 'content_start', blockType: 'text' })
+      send({ type: 'content_delta', text: 'Live teammate answer' })
+      send({ type: 'status', state: 'idle' })
+
+      const completedTeam = {
+        ...team,
+        members: [{ ...member, status: 'completed' as const }],
+      }
+      useTeamStore.setState({
+        activeTeam: completedTeam,
+        memberTeamBySession: { [sessionId]: completedTeam },
+      })
+      staleTerminalPoll.resolve({ messages: [] })
+      await pendingPoll
+
+      expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([
+        expect.objectContaining({ content: 'Live teammate answer' }),
+      ])
+      expect(useChatStore.getState().sessions[sessionId]?.agentStreamRevision).toBe(2)
+
+      await useTeamStore.getState().refreshMemberSession(sessionId)
+      expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([
+        expect.objectContaining({ content: 'Durable teammate answer' }),
+      ])
+      expect(useChatStore.getState().sessions[sessionId]?.agentStreamRevision).toBe(0)
+    } finally {
+      unregister()
+    }
+  })
+
+  it('backfills durable member history ahead of an active live stream and converges without duplicates', async () => {
+    const initialTranscript = deferred<any>()
+    const now = new Date().toISOString()
+    getMemberTranscriptMock
+      .mockReturnValueOnce(initialTranscript.promise)
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'durable-tool-result',
+            type: 'tool_result',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'durable-fragment/Read:0',
+              original_tool_use_id: 'Read:0',
+              content: 'file body',
+            }],
+            timestamp: now,
+          },
+          {
+            id: 'durable-final-answer',
+            type: 'assistant',
+            content: [{ type: 'text', text: 'Done.' }],
+            timestamp: now,
+          },
+        ],
+        signature: 'terminal-signature',
+        cursor: 'terminal-cursor',
+        afterOrdinal: 3,
+      })
+    const member = {
+      agentId: 'worker@live-transcript-team',
+      name: 'worker',
+      role: 'worker',
+      status: 'running' as const,
+      activity: 'active' as const,
+    }
+    const team = {
+      name: 'live-transcript-team',
+      leadSessionId: 'live-transcript-lead',
+      incarnationId: 'live-transcript-incarnation',
+      createdAt: '2026-08-10T00:00:00.000Z',
+      members: [member],
+    }
+    const sessionId = memberSessionId(member.agentId, team.incarnationId)
+    useTeamStore.setState({
+      activeTeam: team,
+      memberTeamBySession: { [sessionId]: team },
+    })
+    const pendingInitialRead = useTeamStore.getState().refreshMemberSession(sessionId)
+    const unregister = registerAgentRunSession(
+      team.leadSessionId,
+      sessionId,
+      [member.agentId],
+      { streamEventIdPrefix: 'runAgentId' },
+    )
+
+    const send = (event: Extract<import('../types/chat').ServerMessage, { type: 'agent_run_event' }>['event']) => {
+      useChatStore.getState().handleServerMessage(team.leadSessionId, {
+        type: 'agent_run_event',
+        runAgentId: 'live-fragment',
+        streamId: 'live-transcript-stream',
+        targetAgentId: member.agentId,
+        event,
+      })
+    }
+
+    try {
+      send({ type: 'thinking', text: 'Working through the request', complete: true })
+      send({ type: 'content_start', blockType: 'text' })
+      send({ type: 'content_delta', text: 'Live preface' })
+      send({
+        type: 'content_start',
+        blockType: 'tool_use',
+        toolName: 'Read',
+        toolUseId: 'Read:0',
+      })
+      useChatStore.setState((state) => ({
+        sessions: {
+          ...state.sessions,
+          [sessionId]: {
+            ...state.sessions[sessionId]!,
+            streamingText: 'Live preface — unpersisted live tail',
+            streamingToolInput: '{"file_path":',
+          },
+        },
+      }))
+
+      initialTranscript.resolve({
+        messages: [
+          {
+            id: 'captain-initial-prompt',
+            type: 'user',
+            content: '<teammate-message teammate_id="team-lead" color="blue">Implement the API</teammate-message>',
+            timestamp: now,
+          },
+          {
+            id: 'durable-active-turn',
+            type: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'Working through the request' },
+              { type: 'text', text: 'Live preface' },
+              {
+                type: 'tool_use',
+                id: 'durable-fragment/Read:0',
+                original_tool_use_id: 'Read:0',
+                name: 'Read',
+                input: { file_path: '/tmp/input.ts' },
+              },
+            ],
+            timestamp: now,
+          },
+        ],
+        signature: 'active-signature',
+        cursor: 'active-cursor',
+        afterOrdinal: 1,
+      })
+      await pendingInitialRead
+
+      const activeSession = useChatStore.getState().sessions[sessionId]!
+      expect(activeSession.messages.map(message => message.type)).toEqual([
+        'user_text',
+        'thinking',
+        'assistant_text',
+        'tool_use',
+      ])
+      expect(activeSession.messages[0]).toMatchObject({
+        content: 'Implement the API',
+        teammateFrom: 'team-lead',
+      })
+      expect(activeSession.messages.filter(message => message.type === 'tool_use')).toEqual([
+        expect.objectContaining({
+          toolUseId: 'live-fragment/Read:0',
+          isPending: true,
+        }),
+      ])
+      expect(activeSession.messages.filter(message => message.type === 'thinking')).toHaveLength(1)
+      expect(activeSession.messages.filter(message => message.type === 'assistant_text')).toHaveLength(1)
+      expect(activeSession.chatState).toBe('tool_executing')
+      expect(activeSession.agentStreamRevision).toBe(1)
+      expect(activeSession.activeToolUseId).toBe('live-fragment/Read:0')
+      expect(activeSession.streamingText).toBe(' — unpersisted live tail')
+      expect(activeSession.streamingToolInput).toBe('{"file_path":')
+
+      send({
+        type: 'tool_use_complete',
+        toolName: 'Read',
+        toolUseId: 'Read:0',
+        input: { file_path: '/tmp/input.ts' },
+      })
+      send({
+        type: 'tool_result',
+        toolUseId: 'Read:0',
+        content: 'file body',
+        isError: false,
+      })
+      send({ type: 'status', state: 'idle' })
+      const completedTeam = {
+        ...team,
+        members: [{ ...member, status: 'completed' as const, activity: 'exited' as const }],
+      }
+      useTeamStore.setState({
+        activeTeam: completedTeam,
+        memberTeamBySession: { [sessionId]: completedTeam },
+      })
+
+      await useTeamStore.getState().refreshMemberSession(sessionId)
+
+      const settledSession = useChatStore.getState().sessions[sessionId]!
+      expect(settledSession.messages[0]).toMatchObject({
+        type: 'user_text',
+        content: 'Implement the API',
+      })
+      expect(settledSession.messages.filter(message => message.type === 'tool_use')).toHaveLength(1)
+      expect(settledSession.messages.filter(message => message.type === 'tool_result')).toHaveLength(1)
+      expect(settledSession.messages.filter(message => (
+        message.type === 'assistant_text' && message.content === 'Live preface'
+      ))).toHaveLength(1)
+      expect(settledSession.messages.filter(message => (
+        message.type === 'assistant_text' && message.content === 'Done.'
+      ))).toHaveLength(1)
+      expect(settledSession.chatState).toBe('idle')
+      expect(settledSession.agentStreamRevision).toBe(0)
+    } finally {
+      unregister()
+    }
+  })
+
   it('joins physical-owner live activity with its fragment-scoped transcript identity', async () => {
     getMemberTranscriptMock
       .mockResolvedValueOnce({
@@ -1119,6 +1565,220 @@ describe('teamStore workbench timeline', () => {
 
   afterEach(() => {
     useTeamStore.getState().clearTeam()
+  })
+
+  function absentWorkbench(sessionId = 'lead-session') {
+    return new ApiError(404, {
+      error: 'NOT_FOUND',
+      message: `No Agent Teams workbench for session: ${sessionId}`,
+    })
+  }
+
+  it('backs off confirmed absence per session, then discovers a workbench after expiry', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      getWorkbenchForSessionMock.mockRejectedValue(absentWorkbench())
+      await useTeamStore.getState().fetchTeamForSession('lead-session')
+      now.mockReturnValue(60_999)
+      await useTeamStore.getState().fetchTeamForSession('lead-session')
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(1)
+      getWorkbenchForSessionMock.mockRejectedValueOnce(absentWorkbench('other-session'))
+      await useTeamStore.getState().fetchTeamForSession('other-session')
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+      const snapshot = workbench('new-v1', 'in_progress')
+      getWorkbenchForSessionMock.mockResolvedValue({
+        sessionId: 'lead-session', teamName: 'team-workbench', source: 'live', snapshots: [snapshot],
+      })
+      now.mockReturnValue(61_000)
+      await useTeamStore.getState().fetchTeamForSession('lead-session')
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(3)
+      expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots).toEqual([snapshot])
+      now.mockReturnValue(66_000)
+      await useTeamStore.getState().fetchTeamForSession('lead-session')
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(4)
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it.each([
+    new ApiError(500, { error: 'INTERNAL_ERROR', message: 'unavailable' }),
+    new ApiError(404, { error: 'NOT_FOUND', message: 'Unknown API route' }),
+    new ApiError(404, { error: 'NOT_FOUND', message: 'No Agent Teams workbench for session: other-session' }),
+    new ApiError(403, { error: 'FORBIDDEN', message: 'denied' }),
+    new TypeError('Failed to fetch'),
+    new Error('Request timed out after 120s'),
+  ])('does not cache a discovery failure as absence: %s', async (error) => {
+    getWorkbenchForSessionMock.mockRejectedValueOnce(error).mockResolvedValueOnce({
+      sessionId: 'lead-session', teamName: 'team-workbench', source: 'live',
+      snapshots: [workbench('v1', 'pending')],
+    })
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+    expect(useTeamStore.getState().teamNameBySession['lead-session']).toBe('team-workbench')
+  })
+
+  it('invalidates absence on reconnect, team creation and store reset', async () => {
+    getWorkbenchForSessionMock.mockRejectedValue(absentWorkbench())
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+    getTeamMock.mockRejectedValue(new Error('not ready'))
+    getWorkbenchMock.mockRejectedValue(new Error('not ready'))
+    useTeamStore.getState().handleTeamCreated('team-workbench', 'lead-session')
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(3)
+    useTeamStore.getState().clearTeam()
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('clears cached absence when a named workbench update arrives', async () => {
+    getWorkbenchForSessionMock.mockRejectedValueOnce(absentWorkbench())
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    getWorkbenchMock.mockResolvedValueOnce(workbench('v1', 'pending'))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    getWorkbenchForSessionMock.mockResolvedValueOnce({
+      sessionId: 'lead-session', teamName: 'team-workbench', source: 'live',
+      snapshots: [workbench('v2', 'completed')],
+    })
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+    expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.at(-1)?.version).toBe('v2')
+  })
+
+  it('does not retain a previous absence when forced discovery fails transiently', async () => {
+    getWorkbenchForSessionMock.mockRejectedValueOnce(absentWorkbench())
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    getWorkbenchForSessionMock.mockRejectedValueOnce(new ApiError(500, { message: 'unavailable' }))
+    await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
+    await useTeamStore.getState().fetchTeamForSession('lead-session')
+    expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not let a stale missing response suppress discovery after creation or reset', async () => {
+    for (const invalidate of [
+      () => useTeamStore.getState().handleTeamCreated('team-workbench', 'lead-session'),
+      () => useTeamStore.getState().clearTeam(),
+    ]) {
+      useTeamStore.getState().clearTeam()
+      const pending = deferred<never>()
+      getWorkbenchForSessionMock.mockReset().mockReturnValueOnce(pending.promise)
+      getTeamMock.mockRejectedValue(new Error('not ready'))
+      getWorkbenchMock.mockRejectedValue(new Error('not ready'))
+      const discovery = useTeamStore.getState().fetchTeamForSession('lead-session')
+      invalidate()
+      pending.reject(absentWorkbench())
+      await discovery
+      getWorkbenchForSessionMock.mockResolvedValueOnce({
+        sessionId: 'lead-session', teamName: 'team-workbench', source: 'live',
+        snapshots: [workbench('v1', 'pending')],
+      })
+      await useTeamStore.getState().fetchTeamForSession('lead-session')
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+      expect(useTeamStore.getState().teamNameBySession['lead-session']).toBe('team-workbench')
+    }
+  })
+
+  it('keeps each member model through the roster read instead of dropping it', async () => {
+    const snapshot = workbench('v1', 'in_progress')
+    getWorkbenchForSessionMock.mockResolvedValue({
+      sessionId: 'lead-session',
+      teamName: 'team-workbench',
+      snapshots: [{
+        ...snapshot,
+        team: {
+          ...snapshot.team,
+          members: [
+            { ...snapshot.team.members[0]!, model: 'claude-opus-4-8' },
+            // A mapped provider id is not a known family — it must still survive
+            // verbatim rather than being normalised away.
+            { ...snapshot.team.members[1]!, model: 'qwen3.7-plus[1m]' },
+          ],
+        },
+      }],
+      source: 'live',
+    })
+
+    await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
+
+    const members = useTeamStore.getState()
+      .workbenchesBySession['lead-session']?.snapshots.at(-1)?.team.members ?? []
+    expect(members.map(member => member.model)).toEqual(['claude-opus-4-8', 'qwen3.7-plus[1m]'])
+  })
+
+  it('reports no model rather than inventing one when the roster omits it', async () => {
+    const snapshot = workbench('v1', 'in_progress')
+    getWorkbenchForSessionMock.mockResolvedValue({
+      sessionId: 'lead-session',
+      teamName: 'team-workbench',
+      snapshots: [snapshot],
+      source: 'live',
+    })
+
+    await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
+
+    const members = useTeamStore.getState()
+      .workbenchesBySession['lead-session']?.snapshots.at(-1)?.team.members ?? []
+    expect(members.map(member => member.model)).toEqual([undefined, undefined])
+  })
+
+  it('keeps unknown watcher identities out of each roster and refreshes authoritative data', () => {
+    getTeamMock.mockReturnValue(new Promise(() => {}))
+    getWorkbenchMock.mockReturnValue(new Promise(() => {}))
+    const snapshot = workbench('v1', 'in_progress')
+    const memberSession = memberSessionId('lead@team-workbench')
+    useTeamStore.setState({
+      activeTeam: snapshot.team,
+      memberTeamBySession: {
+        [memberSession]: {
+          ...snapshot.team,
+          members: [snapshot.team.members[0]!],
+        },
+      },
+      workbenchesBySession: {
+        'lead-session': {
+          teamName: 'team-workbench',
+          snapshots: [snapshot],
+          loading: false,
+          error: null,
+        },
+      },
+    })
+
+    useTeamStore.getState().handleTeamUpdate('team-workbench', [
+      {
+        agentId: 'worker@team-workbench',
+        role: 'worker',
+        status: 'completed',
+        activity: 'exited',
+      },
+      { agentId: 'Read@team-workbench', role: 'Read', status: 'running' },
+      { agentId: 'TaskCreate@team-workbench', role: 'TaskCreate', status: 'running' },
+    ])
+
+    const state = useTeamStore.getState()
+    expect(state.activeTeam?.members).toEqual([
+      expect.objectContaining({ agentId: 'lead@team-workbench' }),
+      expect.objectContaining({
+        agentId: 'worker@team-workbench',
+        status: 'completed',
+        activity: 'exited',
+      }),
+    ])
+    expect(state.memberTeamBySession[memberSession]?.members.map((member) => member.agentId))
+      .toEqual(['lead@team-workbench'])
+    expect(
+      state.workbenchesBySession['lead-session']?.snapshots.at(-1)?.team.members.map(
+        (member) => member.agentId,
+      ),
+    ).toEqual(['lead@team-workbench', 'worker@team-workbench'])
+    expect(
+      state.workbenchesBySession['lead-session']?.snapshots.at(-1)?.team.members[1],
+    ).toMatchObject({ status: 'completed', activity: 'exited' })
+    expect(getTeamMock).toHaveBeenCalledWith('team-workbench')
+    expect(getWorkbenchMock).toHaveBeenCalledWith('team-workbench')
   })
 
   it('keeps collecting live snapshots while the user remains on a historical state', async () => {
@@ -1573,5 +2233,578 @@ describe('teamStore workbench timeline', () => {
     expect(
       useTeamStore.getState().getMemberBySessionId('team-member:lead@team-workbench'),
     ).toMatchObject({ agentId: 'lead@team-workbench' })
+  })
+})
+
+describe('teamStore member recovery states', () => {
+  const WORKER_ID = 'worker@team-workbench'
+  const retry = { attempt: 2, max: 5, nextAt: 1_790_000_045_000 }
+
+  /** A workbench whose worker carries server-shaped fields, e.g. `status: 'failed'`. */
+  function workbenchWithWorker(version: string, worker: Record<string, unknown>): TeamWorkbenchSnapshot {
+    const base = workbench(version, 'in_progress')
+    return {
+      ...base,
+      team: {
+        ...base.team,
+        members: [
+          base.team.members[0]!,
+          { ...base.team.members[1]!, ...worker } as TeamWorkbenchSnapshot['team']['members'][number],
+        ],
+      },
+    }
+  }
+
+  function latestWorker() {
+    return useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.at(-1)
+      ?.team.members.find((member) => member.agentId === WORKER_ID)
+  }
+
+  beforeEach(() => {
+    vi.useRealTimers()
+    getMemberTranscriptMock.mockReset()
+    getWorkbenchForSessionMock.mockReset()
+    getWorkbenchMock.mockReset()
+    getTeamMock.mockReset()
+    sendMemberMessageMock.mockReset()
+    sendMemberMessageMock.mockResolvedValue({ ok: true })
+    useTeamStore.getState().clearTeam()
+    useChatStore.setState({ sessions: {} })
+    useTabStore.setState({ tabs: [], activeTabId: null })
+  })
+
+  afterEach(() => {
+    useTeamStore.getState().clearTeam()
+  })
+
+  it('reads stopped, failed and retrying members from the team roster', async () => {
+    getTeamMock.mockResolvedValue({
+      name: 'team-recovery',
+      leadAgentId: 'lead@team-recovery',
+      members: [
+        {
+          agentId: 'crashed@team-recovery',
+          name: 'crashed',
+          status: 'failed',
+          activity: 'stopped',
+          lastError: 'Restart failed: spawn ENOENT',
+        },
+        {
+          agentId: 'retrying@team-recovery',
+          name: 'retrying',
+          status: 'idle',
+          activity: 'idle',
+          lastError: 'Provider stream ended without message_stop',
+          autoRetry: retry,
+        },
+        {
+          // A malformed record must not invent a failure or a schedule.
+          agentId: 'garbled@team-recovery',
+          name: 'garbled',
+          status: 'idle',
+          activity: 'idle',
+          lastError: '   ',
+          autoRetry: { attempt: '2', max: 5, nextAt: 1 },
+        },
+      ],
+    })
+
+    await useTeamStore.getState().fetchTeamDetail('team-recovery')
+
+    const [crashed, retrying, garbled] = useTeamStore.getState().activeTeam?.members ?? []
+    expect(crashed).toMatchObject({
+      status: 'error',
+      activity: 'stopped',
+      lastError: 'Restart failed: spawn ENOENT',
+    })
+    expect(crashed?.autoRetry).toBeUndefined()
+    expect(retrying).toMatchObject({
+      status: 'idle',
+      activity: 'idle',
+      lastError: 'Provider stream ended without message_stop',
+      autoRetry: retry,
+    })
+    expect(garbled?.lastError).toBeUndefined()
+    expect(garbled?.autoRetry).toBeUndefined()
+  })
+
+  it('carries recovery state through live and archived workbench snapshots', async () => {
+    getWorkbenchMock.mockResolvedValue(workbenchWithWorker('v1', {
+      status: 'failed',
+      activity: 'idle',
+      lastError: 'Credit balance is too low',
+    }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(latestWorker()).toMatchObject({ status: 'error', lastError: 'Credit balance is too low' })
+
+    getWorkbenchForSessionMock.mockResolvedValue({
+      sessionId: 'lead-session',
+      teamName: 'team-workbench',
+      source: 'archive',
+      snapshots: [workbenchWithWorker('v2', { status: 'idle', activity: 'stopped', autoRetry: retry })],
+    })
+    await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
+
+    // A snapshot that no longer records the failure has recovered from it.
+    expect(latestWorker()).toMatchObject({ status: 'idle', activity: 'stopped', autoRetry: retry })
+    expect(latestWorker()?.lastError).toBeUndefined()
+  })
+
+  it('applies watcher patches to every view, clearing on null and keeping what was omitted', () => {
+    const snapshot = workbench('v1', 'in_progress')
+    const memberSession = memberSessionId(WORKER_ID)
+    useTeamStore.setState({
+      activeTeam: snapshot.team,
+      memberTeamBySession: { [memberSession]: snapshot.team },
+      workbenchesBySession: {
+        'lead-session': { teamName: 'team-workbench', snapshots: [snapshot], loading: false, error: null },
+      },
+    })
+    const workerViews = () => {
+      const state = useTeamStore.getState()
+      return [
+        state.activeTeam,
+        state.memberTeamBySession[memberSession],
+        state.workbenchesBySession['lead-session']?.snapshots.at(-1)?.team,
+      ].map((team) => team?.members.find((member) => member.agentId === WORKER_ID))
+    }
+    const update = (patch: Partial<TeamMemberStatus>) => useTeamStore.getState().handleTeamUpdate(
+      'team-workbench',
+      [{ agentId: WORKER_ID, role: 'worker', status: 'idle', ...patch }],
+    )
+
+    update({
+      status: 'error',
+      activity: 'stopped',
+      lastError: 'Restart failed: spawn ENOENT',
+      autoRetry: null,
+    })
+    for (const worker of workerViews()) {
+      expect(worker).toMatchObject({
+        status: 'error',
+        activity: 'stopped',
+        lastError: 'Restart failed: spawn ENOENT',
+      })
+      expect(worker?.autoRetry).toBeUndefined()
+    }
+
+    update({ activity: 'idle', lastError: 'API Error: 529 overloaded', autoRetry: retry })
+    for (const worker of workerViews()) {
+      expect(worker).toMatchObject({
+        status: 'idle',
+        activity: 'idle',
+        lastError: 'API Error: 529 overloaded',
+        autoRetry: retry,
+      })
+    }
+
+    // A server that predates the failure fields says nothing about them.
+    update({ activity: 'active', status: 'running' })
+    for (const worker of workerViews()) {
+      expect(worker).toMatchObject({ lastError: 'API Error: 529 overloaded', autoRetry: retry })
+    }
+
+    update({ activity: 'idle', lastError: null, autoRetry: null })
+    for (const worker of workerViews()) {
+      expect(worker?.lastError).toBeUndefined()
+      expect(worker?.autoRetry).toBeUndefined()
+    }
+  })
+
+  it('shows a failed member busy while the turn that brings it back runs', async () => {
+    getMemberTranscriptMock.mockResolvedValue({ messages: [] })
+    getWorkbenchMock.mockResolvedValueOnce(workbenchWithWorker('v1', {
+      status: 'failed',
+      activity: 'idle',
+      lastError: 'Credit balance is too low',
+    }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const sessionId = memberSessionId(WORKER_ID)
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('idle')
+
+    // The runtime keeps the failure on record until the new turn succeeds.
+    getWorkbenchMock.mockResolvedValueOnce(workbenchWithWorker('v2', {
+      status: 'failed',
+      activity: 'active',
+      lastError: 'Credit balance is too low',
+    }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+
+    getWorkbenchMock.mockResolvedValueOnce(workbenchWithWorker('v3', { status: 'idle', activity: 'idle' }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('idle')
+  })
+
+  it('waits for a failed member to answer the message sent to recover it', async () => {
+    getMemberTranscriptMock.mockResolvedValue({ messages: [] })
+    getWorkbenchMock.mockResolvedValue(workbenchWithWorker('v1', {
+      status: 'failed',
+      activity: 'idle',
+      lastError: 'Credit balance is too low',
+    }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const sessionId = memberSessionId(WORKER_ID)
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+    expect(getMemberTranscriptMock).toHaveBeenCalledTimes(1)
+
+    await useTeamStore.getState().sendMessageToMember(sessionId, 'Credits topped up, please continue')
+
+    expect(sendMemberMessageMock).toHaveBeenCalledWith(
+      'team-workbench',
+      WORKER_ID,
+      'Credits topped up, please continue',
+    )
+    // The conversation keeps following the transcript, and the failure still
+    // on record is the one this message answers, so it does not end the wait.
+    expect(getMemberTranscriptMock).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+
+    // A different failure since then means the recovery turn failed as well.
+    useTeamStore.getState().handleTeamUpdate('team-workbench', [{
+      agentId: WORKER_ID,
+      role: 'worker',
+      status: 'error',
+      activity: 'idle',
+      lastError: 'API Error: 401 invalid x-api-key',
+      autoRetry: null,
+    }])
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('idle')
+  })
+
+  it('stops waiting for a reply once the member fails after the message', async () => {
+    getMemberTranscriptMock.mockResolvedValue({ messages: [] })
+    getWorkbenchMock.mockResolvedValue(workbenchWithWorker('v1', { status: 'idle', activity: 'idle' }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const sessionId = memberSessionId(WORKER_ID)
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+
+    await useTeamStore.getState().sendMessageToMember(sessionId, 'Please review the API routes')
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+
+    useTeamStore.getState().handleTeamUpdate('team-workbench', [{
+      agentId: WORKER_ID,
+      role: 'worker',
+      status: 'error',
+      activity: 'idle',
+      lastError: 'Credit balance is too low',
+      autoRetry: null,
+    }])
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('idle')
+  })
+
+  it('stops waiting once a command the member ran shows up, even though it never replies', async () => {
+    const timestamp = new Date().toISOString()
+    getMemberTranscriptMock.mockResolvedValue({ messages: [] })
+    getWorkbenchMock.mockResolvedValue(workbenchWithWorker('v1', { status: 'idle', activity: 'idle' }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const sessionId = memberSessionId(WORKER_ID)
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+
+    await useTeamStore.getState().sendMessageToMember(sessionId, '/compact')
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+
+    // What the member's CLI records for /compact: a summary and the command, no reply.
+    getMemberTranscriptMock.mockResolvedValue({ messages: [
+      { id: 'boundary', type: 'system', content: 'Conversation compacted', timestamp },
+      { id: 'summary', type: 'user', content: 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: reviewed the routes.', timestamp },
+      { id: 'command', type: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>', timestamp },
+      { id: 'output', type: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>', timestamp },
+    ] })
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('idle')
+  })
+
+  it('keeps waiting for the reply to an ordinary message whose prompt already shows', async () => {
+    const timestamp = new Date().toISOString()
+    getMemberTranscriptMock.mockResolvedValue({ messages: [] })
+    getWorkbenchMock.mockResolvedValue(workbenchWithWorker('v1', { status: 'idle', activity: 'idle' }))
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const sessionId = memberSessionId(WORKER_ID)
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+
+    await useTeamStore.getState().sendMessageToMember(sessionId, 'compact the notes please')
+    getMemberTranscriptMock.mockResolvedValue({ messages: [
+      { id: 'echo', type: 'user', content: 'compact the notes please', timestamp },
+    ] })
+    await useTeamStore.getState().refreshMemberSession(sessionId)
+    expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+  })
+})
+
+describe('teamStore execution provider snapshots', () => {
+  it('preserves the actual provider and model when hydrating team detail', async () => {
+    useTeamStore.getState().clearTeam()
+    getTeamMock.mockResolvedValue({
+      name: 'provider-snapshot-team',
+      members: [{ agentId: 'worker@provider-snapshot-team', name: 'worker', role: 'engineer', status: 'running', model: 'same-model-id', providerId: 'second-provider', providerName: 'Execution provider' }],
+    })
+    await useTeamStore.getState().fetchTeamDetail('provider-snapshot-team')
+    expect(useTeamStore.getState().activeTeam?.members[0]).toMatchObject({
+      model: 'same-model-id', providerId: 'second-provider', providerName: 'Execution provider',
+    })
+  })
+
+  it('clears a single session team cache and discards in-flight discovery without disturbing other sessions', async () => {
+    useTeamStore.getState().clearTeam()
+    const now = '2026-10-18T00:00:00.000Z'
+    const timeline = (leadSessionId: string, teamName: string) => ({
+      teamName,
+      loading: false,
+      error: null,
+      snapshots: [{
+        version: 'v1',
+        generatedAt: now,
+        team: {
+          name: teamName,
+          leadAgentId: 'lead',
+          leadSessionId,
+          createdAt: now,
+          members: [
+            { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+            { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+          ],
+        },
+        tasks: [],
+        messages: [],
+      }],
+    })
+    useTeamStore.setState({
+      teams: [{ name: 'team-a', createdAt: now, memberCount: 2, activeCount: 1, leadSessionId: 'lead-a', incarnationId: 'inc-a' } as never],
+      activeTeam: timeline('lead-a', 'team-a').snapshots[0]!.team,
+      memberTeamBySession: { 'member:team-a:worker': timeline('lead-a', 'team-a').snapshots[0]!.team },
+      teamNameBySession: { 'lead-a': 'team-a', 'lead-b': 'team-b' },
+      activeTeamStartedAtBySession: { 'lead-a': 1, 'lead-b': 2 },
+      workbenchesBySession: {
+        'lead-a': timeline('lead-a', 'team-a'),
+        'lead-b': timeline('lead-b', 'team-b'),
+      },
+    })
+
+    let resolveDiscovery!: (value: unknown) => void
+    let resolveDetail!: (value: unknown) => void
+    getWorkbenchForSessionMock.mockReturnValueOnce(new Promise((resolve) => { resolveDiscovery = resolve }))
+    getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+    const pendingDiscovery = useTeamStore.getState().fetchTeamForSession('lead-a', { force: true })
+    const pendingDetail = useTeamStore.getState().fetchTeamDetail('team-a')
+
+    useTeamStore.getState().clearSessionState('lead-a')
+    expect(useTeamStore.getState().workbenchesBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().teamNameBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+    expect(useTeamStore.getState().memberTeamBySession['member:team-a:worker']).toBeUndefined()
+    expect(useTeamStore.getState().workbenchesBySession['lead-b']?.teamName).toBe('team-b')
+    expect(useTeamStore.getState().teamNameBySession['lead-b']).toBe('team-b')
+
+    resolveDiscovery({
+      teamName: 'team-a',
+      snapshots: timeline('lead-a', 'team-a').snapshots,
+    })
+    resolveDetail(timeline('lead-a', 'team-a').snapshots[0]!.team)
+    await Promise.all([pendingDiscovery, pendingDetail])
+    expect(useTeamStore.getState().workbenchesBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().teamNameBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+
+    // clearTeam resets team summaries as well so cross-environment switches never leak them.
+    useTeamStore.getState().clearTeam()
+    expect(useTeamStore.getState().teams).toEqual([])
+    expect(useTeamStore.getState().error).toBeNull()
+  })
+
+  it('ignores historical tombstones in other sessions when clearing same-name team state and cancels in-flight detail fetches', async () => {
+    useTeamStore.getState().clearTeam()
+    const now = '2026-10-18T00:00:00.000Z'
+    const deletedTeam = {
+      name: 'shared-name',
+      incarnationId: 'inc-old',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-old',
+      createdAt: now,
+      members: [{ agentId: 'lead', role: 'Lead', status: 'completed' as const, activity: 'exited' as const }],
+    }
+    const liveTeam = {
+      name: 'shared-name',
+      incarnationId: 'inc-live',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-live',
+      createdAt: '2026-10-18T01:00:00.000Z',
+      members: [
+        { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+        { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+      ],
+    }
+    useTeamStore.setState({
+      activeTeam: liveTeam,
+      teamNameBySession: { 'lead-live': 'shared-name' },
+      workbenchesBySession: {
+        'lead-old': {
+          teamName: 'shared-name',
+          loading: false,
+          error: null,
+          snapshots: [{ version: 'v1:deleted', generatedAt: now, deletedAt: now, team: deletedTeam, tasks: [], messages: [] }],
+        },
+        'lead-live': {
+          teamName: 'shared-name',
+          loading: false,
+          error: null,
+          snapshots: [{ version: 'v1', generatedAt: now, team: liveTeam, tasks: [], messages: [] }],
+        },
+      },
+    })
+
+    let resolveDetail!: (value: unknown) => void
+    getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+    const pendingDetail = useTeamStore.getState().fetchTeamDetail('shared-name')
+
+    useTeamStore.getState().clearSessionState('lead-live')
+    resolveDetail(liveTeam)
+    await pendingDetail
+
+    expect(useTeamStore.getState().teamNameBySession['lead-live']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+    expect(useTeamStore.getState().workbenchesBySession['lead-old']?.snapshots.at(-1)?.deletedAt).toBe(now)
+  })
+
+  it('discards in-flight fetchTeamDetail, fetchWorkbench, and retry timers for a cleared session even when another session shares the team name', async () => {
+    vi.useFakeTimers()
+    try {
+      useTeamStore.getState().clearTeam()
+      getTeamMock.mockClear()
+      getWorkbenchMock.mockClear()
+      const now = '2026-10-18T00:00:00.000Z'
+      const pausedOldTeam = {
+        name: 'shared-team',
+        incarnationId: 'inc-old',
+        leadAgentId: 'lead',
+        leadSessionId: 'lead-old',
+        createdAt: now,
+        members: [
+          { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+          { agentId: 'worker', role: 'Worker', status: 'idle' as const, activity: 'stopped' as const },
+        ],
+      }
+      const newTeam = {
+        name: 'shared-team',
+        incarnationId: 'inc-new',
+        leadAgentId: 'lead',
+        leadSessionId: 'lead-new',
+        createdAt: '2026-10-18T01:00:00.000Z',
+        members: [
+          { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+          { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+        ],
+      }
+      useTeamStore.setState({
+        teamNameBySession: { 'lead-old': 'shared-team' },
+        workbenchesBySession: {
+          'lead-old': {
+            teamName: 'shared-team',
+            loading: false,
+            error: null,
+            snapshots: [{ version: 'v1', generatedAt: now, team: pausedOldTeam, tasks: [], messages: [] }],
+          },
+        },
+      })
+
+      let resolveDetail!: (value: unknown) => void
+      let resolveWorkbench!: (value: unknown) => void
+      getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+      getWorkbenchMock.mockReturnValueOnce(new Promise((resolve) => { resolveWorkbench = resolve }))
+
+      useTeamStore.getState().handleTeamCreated('shared-team', 'lead-new', { incarnationId: 'inc-new', createdAt: 2000 })
+      expect(getTeamMock).toHaveBeenCalledTimes(1)
+      expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+      // Clear lead-new BEFORE its workbench hydrates (while lead-old still references 'shared-team').
+      useTeamStore.getState().clearSessionState('lead-new')
+      resolveDetail(newTeam)
+      resolveWorkbench({ version: 'v1', generatedAt: '2026-10-18T01:00:00.000Z', team: newTeam, tasks: [], messages: [] })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(useTeamStore.getState().teamNameBySession['lead-new']).toBeUndefined()
+      expect(useTeamStore.getState().workbenchesBySession['lead-new']).toBeUndefined()
+
+      // Retry timers scheduled by handleTeamCreated for lead-new must not fire subsequent fetches either.
+      const detailCallsBeforeTimers = getTeamMock.mock.calls.length
+      const workbenchCallsBeforeTimers = getWorkbenchMock.mock.calls.length
+      vi.advanceTimersByTime(10_000)
+      expect(getTeamMock.mock.calls.length).toBe(detailCallsBeforeTimers)
+      expect(getWorkbenchMock.mock.calls.length).toBe(workbenchCallsBeforeTimers)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('closes only team companion tabs before clearing state and cleans matching teams summary and runtime controls', () => {
+    useTeamStore.getState().clearTeam()
+    useTeamRuntimeControlStore.getState().clear()
+    const now = '2026-10-18T00:00:00.000Z'
+    const teamA = {
+      name: 'team-a',
+      incarnationId: 'inc-a',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-a',
+      createdAt: now,
+      members: [
+        { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+        { agentId: 'worker@team-a', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+      ],
+    }
+    const memberTabId = memberSessionId('worker@team-a', 'inc-a')
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'lead-a', title: 'Lead A', type: 'session', status: 'idle' },
+        { sessionId: '__team__lead-a', title: 'Agent Teams', type: 'team', status: 'idle', teamLeadSessionId: 'lead-a', sourceSessionId: 'lead-a' },
+        { sessionId: memberTabId, title: 'Worker', type: 'team-member', status: 'idle', teamLeadSessionId: 'lead-a', sourceSessionId: 'lead-a' },
+        { sessionId: '__workbench__lead-a', title: 'Files', type: 'workbench', status: 'idle', workbenchSessionId: 'lead-a' },
+        { sessionId: '__subagent__lead-a__tool-1', title: 'Subagent', type: 'subagent', status: 'idle', sourceSessionId: 'lead-a' },
+      ],
+      activeTabId: '__team__lead-a',
+    })
+    const keyA = teamRuntimeControlKey({ teamName: 'team-a', leadSessionId: 'lead-a', incarnationId: 'inc-a' })
+    const keyB = teamRuntimeControlKey({ teamName: 'team-b', leadSessionId: 'lead-b', incarnationId: 'inc-b' })
+    useTeamRuntimeControlStore.setState({
+      byTeam: {
+        [keyA]: { control: null, loading: false, busy: false, operation: null, pauseRequested: true, error: null },
+        [keyB]: { control: null, loading: false, busy: false, operation: null, pauseRequested: false, error: null },
+      },
+    })
+    useTeamStore.setState({
+      teams: [
+        { name: 'team-a', memberCount: 2, incarnationId: 'inc-a' },
+        { name: 'team-b', memberCount: 2, incarnationId: 'inc-b' },
+      ],
+      activeTeam: teamA,
+      memberColors: new Map([['worker@team-a', 'blue'] as never]),
+      teamNameBySession: { 'lead-a': 'team-a' },
+      memberTeamBySession: { [memberTabId]: teamA },
+      workbenchesBySession: {
+        'lead-a': { teamName: 'team-a', loading: false, error: null, snapshots: [{ version: 'v1', generatedAt: now, team: teamA, tasks: [], messages: [] }] },
+      },
+    })
+
+    // Track ordering: companion tabs must already be gone by the time teamStore publishes cleared workbenches.
+    let teamTabStillOpenWhenStoreCleared: boolean | null = null
+    const unsubscribe = useTeamStore.subscribe((next) => {
+      if (!next.workbenchesBySession['lead-a'] && teamTabStillOpenWhenStoreCleared === null) {
+        teamTabStillOpenWhenStoreCleared = useTabStore.getState().tabs.some((tab) => tab.sessionId === '__team__lead-a')
+      }
+    })
+    useTeamStore.getState().clearSessionState('lead-a', { closeCompanionTabs: true })
+    unsubscribe()
+
+    expect(teamTabStillOpenWhenStoreCleared).toBe(false)
+    expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([
+      'lead-a',
+      '__workbench__lead-a',
+      '__subagent__lead-a__tool-1',
+    ])
+    expect(useTeamStore.getState().teams.map((entry) => entry.name)).toEqual(['team-b'])
+    expect(useTeamStore.getState().memberColors.size).toBe(0)
+    expect(useTeamRuntimeControlStore.getState().byTeam[keyA]).toBeUndefined()
+    expect(useTeamRuntimeControlStore.getState().byTeam[keyB]).toBeDefined()
   })
 })

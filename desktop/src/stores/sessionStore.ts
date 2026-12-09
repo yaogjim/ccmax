@@ -3,24 +3,47 @@ import {
   sessionsApi,
   type BatchDeleteSessionsResponse,
   type BranchSessionResponse,
-  type CreateSessionRepositoryOptions,
+  type CreateSessionRequest,
+  type ProjectSessionHistoryParams,
+  type ProjectSessionHistoryResponse,
 } from '../api/sessions'
+import { ApiError } from '../api/client'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import type { LocalIndexStatus, SessionListItem } from '../types/session'
 import type { PermissionMode } from '../types/settings'
+import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
+import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
+import {
+  normalizeProjectKeyList,
+  readStoredSessionPins,
+  writeStoredSessionPins,
+} from '../components/layout/sidebarProjectPreferenceStorage'
 
-const SESSION_LIST_LIMIT = 400
+const PROJECT_HISTORY_PAGE_SIZE = 50
 
-type CreateSessionOptions = {
-  repository?: CreateSessionRepositoryOptions
-  permissionMode?: PermissionMode
+export type ProjectHistoryState = {
+  isLoading: boolean
+  error: string | null
+  initialized: boolean
+  hasMore: boolean
+  nextCursor: string | null
+  sessionIds: Set<string>
+  excludedSessionIds?: Set<string>
+  requestId: number
 }
+type RecentProjectBoundary = { beforeModifiedAt: string; beforeId: string }
+
+type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'>
 
 type BranchSessionResult = Pick<BranchSessionResponse, 'sessionId' | 'title' | 'workDir'>
+
+export type ArchiveSessionsFailure = { id: string; error: unknown }
+export type ArchiveSessionsResult = { successes: string[]; failures: ArchiveSessionsFailure[] }
 
 type SessionStore = {
   sessions: SessionListItem[]
@@ -31,8 +54,32 @@ type SessionStore = {
   sessionListRequestId: number
   isBatchMode: boolean
   selectedSessionIds: Set<string>
+  pinnedSessionIds: string[]
+  historicalSessionIds: Set<string>
+  recentSessionIds: Set<string>
+  /** Session IDs freshly created locally via `createSession` and still known empty (0 messages). */
+  locallyCreatedEmptySessionIds: Set<string>
+  recentProjectBoundaries: Record<string, RecentProjectBoundary>
+  projectSessionTotals: Record<string, number>
+  projectArchivedTotals: Record<string, number>
+  projectHistory: Record<string, ProjectHistoryState>
 
   fetchSessions: (project?: string) => Promise<void>
+  resetForServerSwitch: () => void
+  setPinnedSessionIds: (ids: readonly string[]) => void
+  hydratePinnedSessionsFromPreferences: (ids: readonly string[], options?: { authoritative?: boolean }) => void
+  hydratePinnedSessionsFromCache: () => void
+  pruneLocalPinnedSessions: (ids: readonly string[]) => void
+  setSessionPinned: (
+    id: string,
+    pinned: boolean,
+    options?: { replaceSessionId?: string },
+  ) => Promise<string[]>
+  migratePinnedSession: (oldSessionId: string, newSessionId: string) => Promise<void>
+  loadMoreProjectSessions: (projectRoot: string) => Promise<void>
+  releaseProjectHistory: (projectRoot: string) => void
+  hydrateHistoricalSessions: (sessions: SessionListItem[], runtimeSelections?: Record<string, RuntimeSelection>) => SessionListItem[]
+  openHistoricalSession: (session: SessionListItem, runtimeSelections?: Record<string, RuntimeSelection>) => void
   createSession: (workDir?: string, options?: CreateSessionOptions) => Promise<string>
   branchSession: (
     sourceSessionId: string,
@@ -48,13 +95,119 @@ type SessionStore = {
   deselectSessions: (ids: string[]) => void
   clearSessionSelection: () => void
   renameSession: (id: string, title: string) => Promise<void>
+  setSessionArchived: (id: string, archived: boolean) => Promise<void>
+  /** Archives or restores each id in order and refreshes the list once. */
+  setSessionsArchived: (ids: string[], archived: boolean) => Promise<ArchiveSessionsResult>
   updateSessionTitle: (id: string, title: string) => void
   updateSessionMessageCount: (id: string, messageCount: number) => void
   updateSessionPermissionMode: (id: string, mode: PermissionMode) => void
+  updateSessionWorkDir: (id: string, workDir: string) => void
+  clearLocallyCreatedEmptySession: (id: string) => void
   setActiveSession: (id: string | null) => void
 }
 
 let fetchSessionsRequestId = 0
+let projectHistoryRequestId = 0
+const projectHistoryRequests = new Map<string, {
+  controller: AbortController
+  requestId: number
+  excludedSessionIds: Set<string>
+}>()
+// The local index can lag the create response by one refresh. Keep explicit
+// ids from that response until the list has observed them at least once.
+const pendingCreatedSessionIds = new Set<string>()
+// Track atomic pin/unpin mutations so concurrent clicks never clobber each
+// other, failed writes roll back cleanly, and freshly pinned older sessions
+// stay retained until a fresh `fetchSessions` started after the server write
+// settles observes them.
+type PendingPinMutation = {
+  token: number
+  sessionId: string
+  pinned: boolean
+  replaceSessionId?: string
+  settledAfterRequestId: number | null
+}
+let nextPinMutationToken = 0
+let pinSyncGeneration = 0
+let pinMutationQueue: Promise<void> = Promise.resolve()
+const pendingPinMutations: PendingPinMutation[] = []
+const deletedSessionIdsDuringPinSync = new Set<string>()
+let lastServerPinnedSessionIds: string[] | null = null
+let hasServerPinnedSync = false
+
+function applySinglePinMutation(
+  base: readonly string[],
+  mutation: Pick<PendingPinMutation, 'sessionId' | 'pinned' | 'replaceSessionId'>,
+): string[] {
+  const current = normalizeProjectKeyList(base)
+  if (!mutation.pinned) {
+    return current.filter((id) => id !== mutation.sessionId)
+  }
+  if (mutation.replaceSessionId && mutation.replaceSessionId !== mutation.sessionId) {
+    const withoutTarget = current.filter((id) => id !== mutation.sessionId)
+    const replaceIndex = withoutTarget.indexOf(mutation.replaceSessionId)
+    const replaced = replaceIndex >= 0
+      ? [
+          ...withoutTarget.slice(0, replaceIndex),
+          mutation.sessionId,
+          ...withoutTarget.slice(replaceIndex + 1),
+        ]
+      : [mutation.sessionId, ...withoutTarget]
+    return normalizeProjectKeyList(replaced)
+  }
+  if (current.includes(mutation.sessionId)) return current
+  return normalizeProjectKeyList([mutation.sessionId, ...current])
+}
+
+function applyPinMutations(base: readonly string[], mutations: readonly PendingPinMutation[]): string[] {
+  let next = normalizeProjectKeyList(base)
+  for (const mutation of mutations) {
+    next = applySinglePinMutation(next, mutation)
+  }
+  return next
+}
+
+function getInFlightPinMutations(): PendingPinMutation[] {
+  return pendingPinMutations.filter((entry) => entry.settledAfterRequestId === null)
+}
+
+function pruneObservedPinMutations(requestId: number): PendingPinMutation[] {
+  for (let i = pendingPinMutations.length - 1; i >= 0; i -= 1) {
+    const entry = pendingPinMutations[i]!
+    if (entry.settledAfterRequestId !== null && requestId > entry.settledAfterRequestId) {
+      pendingPinMutations.splice(i, 1)
+    }
+  }
+  return pendingPinMutations
+}
+
+function removePinMutationsForSessions(ids: readonly string[]): void {
+  if (ids.length === 0) return
+  const removed = new Set(ids)
+  const hasInFlight = getInFlightPinMutations().length > 0
+  for (let i = pendingPinMutations.length - 1; i >= 0; i -= 1) {
+    const entry = pendingPinMutations[i]!
+    if (removed.has(entry.sessionId)) {
+      pendingPinMutations.splice(i, 1)
+    }
+  }
+  if (hasInFlight || pendingPinMutations.length > 0) {
+    for (const id of removed) deletedSessionIdsDuringPinSync.add(id)
+  }
+  if (lastServerPinnedSessionIds !== null) {
+    lastServerPinnedSessionIds = lastServerPinnedSessionIds.filter((id) => !removed.has(id))
+  }
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
+}
+// Title notifications and collaboration tool results can arrive before the
+// session-list projection has observed a newly-created transcript. Remember
+// those authoritative names so a later stale `Untitled Session` row cannot
+// erase them while the local index reconciles.
+const pendingSessionTitles = new Map<string, string>()
+const pendingSessionWorkDirs = new Map<string, string>()
 
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
@@ -65,48 +218,517 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   sessionListRequestId: 0,
   isBatchMode: false,
   selectedSessionIds: new Set(),
+  pinnedSessionIds: readStoredSessionPins(),
+  historicalSessionIds: new Set(),
+  recentSessionIds: new Set(),
+  locallyCreatedEmptySessionIds: new Set(),
+  recentProjectBoundaries: {},
+  projectSessionTotals: {},
+  projectArchivedTotals: {},
+  projectHistory: {},
+
+  resetForServerSwitch: () => {
+    pinSyncGeneration += 1
+    fetchSessionsRequestId += 1
+    pinMutationQueue = Promise.resolve()
+    pendingPinMutations.length = 0
+    deletedSessionIdsDuringPinSync.clear()
+    lastServerPinnedSessionIds = null
+    hasServerPinnedSync = false
+    pendingCreatedSessionIds.clear()
+    pendingSessionTitles.clear()
+    pendingSessionWorkDirs.clear()
+    for (const request of projectHistoryRequests.values()) request.controller.abort()
+    projectHistoryRequests.clear()
+    writeStoredSessionPins([])
+    set({
+      sessions: [],
+      activeSessionId: null,
+      pinnedSessionIds: [],
+      historicalSessionIds: new Set(),
+      recentSessionIds: new Set(),
+      locallyCreatedEmptySessionIds: new Set(),
+      recentProjectBoundaries: {},
+      projectHistory: {},
+      projectSessionTotals: {},
+      projectArchivedTotals: {},
+      isBatchMode: false,
+      selectedSessionIds: new Set(),
+      indexStatus: null,
+      sessionListRequestId: fetchSessionsRequestId,
+      isLoading: false,
+      error: null,
+    })
+  },
+
+  setPinnedSessionIds: (ids) => {
+    const normalized = normalizeProjectKeyList(ids)
+    pinSyncGeneration += 1
+    pinMutationQueue = Promise.resolve()
+    pendingPinMutations.length = 0
+    deletedSessionIdsDuringPinSync.clear()
+    lastServerPinnedSessionIds = null
+    hasServerPinnedSync = false
+    set({ pinnedSessionIds: normalized })
+  },
+
+  hydratePinnedSessionsFromPreferences: (ids, options) => {
+    const normalized = normalizeProjectKeyList(ids)
+    const authoritative = options?.authoritative === true
+    if (hasServerPinnedSync) return
+    const inFlight = getInFlightPinMutations()
+    if (inFlight.length > 0) {
+      if (!authoritative) return
+      lastServerPinnedSessionIds = normalized
+      const merged = applyPinMutations(normalized, inFlight)
+      writeStoredSessionPins(merged)
+      set({ pinnedSessionIds: merged })
+      return
+    }
+    if (authoritative) {
+      lastServerPinnedSessionIds = normalized
+    }
+    writeStoredSessionPins(normalized)
+    set({ pinnedSessionIds: normalized })
+  },
+
+  hydratePinnedSessionsFromCache: () => {
+    if (hasServerPinnedSync || pendingPinMutations.length > 0) return
+    if (get().pinnedSessionIds.length > 0) return
+    const cached = readStoredSessionPins()
+    if (cached.length > 0) {
+      set({ pinnedSessionIds: cached })
+    }
+  },
+
+  pruneLocalPinnedSessions: (ids) => {
+    if (ids.length === 0) return
+    const removed = new Set(ids)
+    removePinMutationsForSessions(ids)
+    let nextToCache: string[] | null = null
+    set((state) => {
+      const next = state.pinnedSessionIds.filter((id) => !removed.has(id))
+      if (next.length === state.pinnedSessionIds.length) return state
+      nextToCache = next
+      return { pinnedSessionIds: next }
+    })
+    if (nextToCache !== null) {
+      writeStoredSessionPins(nextToCache)
+    }
+  },
+
+  setSessionPinned: async (id, pinned, options) => {
+    const generation = pinSyncGeneration
+    const previous = get().pinnedSessionIds
+    const wasPinned = previous.includes(id)
+    const previousIndex = previous.indexOf(id)
+    const replaceSessionId = options?.replaceSessionId
+    const wasReplacePinned = Boolean(replaceSessionId && previous.includes(replaceSessionId))
+    const replacePreviousIndex = replaceSessionId ? previous.indexOf(replaceSessionId) : -1
+
+    const entry: PendingPinMutation = {
+      token: ++nextPinMutationToken,
+      sessionId: id,
+      pinned,
+      ...(replaceSessionId ? { replaceSessionId } : {}),
+      settledAfterRequestId: null,
+    }
+    pendingPinMutations.push(entry)
+
+    const optimistic = applySinglePinMutation(previous, entry)
+    writeStoredSessionPins(optimistic)
+    set({ pinnedSessionIds: optimistic })
+
+    // Serialize network mutations FIFO so rapid Pin/Unpin clicks reach the
+    // server in click order and responses advance `lastServerPinnedSessionIds`
+    // monotonically without out-of-order overwrites. Skip queued entries that
+    // were cancelled by a server switch or local deletion.
+    const runNetwork = pinMutationQueue.then(async () => {
+      if (generation !== pinSyncGeneration || !pendingPinMutations.includes(entry)) return null
+      return await sessionsApi.setPinned(id, pinned, options)
+    })
+    pinMutationQueue = runNetwork.then(() => {}, () => {})
+
+    try {
+      const response = await runNetwork
+      if (generation !== pinSyncGeneration || response === null) {
+        if (generation === pinSyncGeneration && getInFlightPinMutations().length === 0) {
+          deletedSessionIdsDuringPinSync.clear()
+        }
+        return get().pinnedSessionIds
+      }
+      const entryStillActive = pendingPinMutations.includes(entry)
+      const serverPinned = normalizeProjectKeyList(response.pinnedSessionIds)
+        .filter((sessionId) => !deletedSessionIdsDuringPinSync.has(sessionId))
+      if (entryStillActive) {
+        entry.settledAfterRequestId = fetchSessionsRequestId
+      }
+      lastServerPinnedSessionIds = serverPinned
+      hasServerPinnedSync = true
+      const inFlight = getInFlightPinMutations()
+      const merged = applyPinMutations(serverPinned, inFlight)
+      if (inFlight.length === 0) {
+        deletedSessionIdsDuringPinSync.clear()
+      }
+      writeStoredSessionPins(merged)
+      set({ pinnedSessionIds: merged })
+
+      if (entryStillActive) {
+        const currentState = get()
+        const session = currentState.sessions.find((item) => item.id === id)
+        const root = session ? (session.projectRoot || session.workDir || session.projectPath) : ''
+        if (root) {
+          const projectTotal = currentState.projectSessionTotals[root]
+          const loadedForProject = currentState.sessions.filter((item) => (
+            !item.archived && (item.projectRoot || item.workDir || item.projectPath) === root
+          )).length
+          const hasUnloadedInProject = typeof projectTotal === 'number' && projectTotal > loadedForProject
+          const boundary = currentState.recentProjectBoundaries[root]
+          const olderThanPreviewBoundary = !pinned
+            && Boolean(session && boundary && isSessionOlderThanBoundary(session, boundary))
+          if (hasUnloadedInProject || olderThanPreviewBoundary) {
+            void get().fetchSessions()
+          }
+        }
+      }
+      return merged
+    } catch (error) {
+      if (generation !== pinSyncGeneration) {
+        return get().pinnedSessionIds
+      }
+      const index = pendingPinMutations.indexOf(entry)
+      if (index < 0) {
+        // The session was deleted locally while this PATCH was in flight;
+        // suppress spurious 404 rollback/toast noise.
+        if (getInFlightPinMutations().length === 0) {
+          deletedSessionIdsDuringPinSync.clear()
+        }
+        return get().pinnedSessionIds
+      }
+      pendingPinMutations.splice(index, 1)
+
+      let rolledBack: string[]
+      if (lastServerPinnedSessionIds !== null) {
+        rolledBack = applyPinMutations(lastServerPinnedSessionIds, getInFlightPinMutations())
+          .filter((sessionId) => !deletedSessionIdsDuringPinSync.has(sessionId))
+      } else {
+        const current = [...get().pinnedSessionIds]
+        if (pinned) {
+          if (replaceSessionId && wasReplacePinned && !wasPinned) {
+            const targetIdx = current.indexOf(id)
+            if (targetIdx >= 0) {
+              current[targetIdx] = replaceSessionId
+            } else if (!current.includes(replaceSessionId)) {
+              current.splice(Math.min(replacePreviousIndex, current.length), 0, replaceSessionId)
+            }
+          } else if (!wasPinned) {
+            const targetIdx = current.indexOf(id)
+            if (targetIdx >= 0) current.splice(targetIdx, 1)
+          }
+        } else if (wasPinned && !current.includes(id)) {
+          current.splice(Math.min(Math.max(previousIndex, 0), current.length), 0, id)
+        }
+        rolledBack = normalizeProjectKeyList(current)
+          .filter((sessionId) => !deletedSessionIdsDuringPinSync.has(sessionId))
+      }
+      if (getInFlightPinMutations().length === 0) {
+        deletedSessionIdsDuringPinSync.clear()
+      }
+      writeStoredSessionPins(rolledBack)
+      set({ pinnedSessionIds: rolledBack })
+      throw error
+    }
+  },
+
+  migratePinnedSession: async (oldSessionId, newSessionId) => {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId) return
+    if (!get().pinnedSessionIds.includes(oldSessionId)) return
+    await get().setSessionPinned(newSessionId, true, { replaceSessionId: oldSessionId })
+  },
 
   fetchSessions: async (project?: string) => {
+    const generation = pinSyncGeneration
     const requestId = ++fetchSessionsRequestId
-    set({ isLoading: true, error: null, sessionListRequestId: requestId })
+    const runtimeSelections = useSessionRuntimeStore.getState().selections
+    // A failed refresh must not clear the list or surface a banner. The sidebar
+    // polls this endpoint, so painting the failure and clearing it on the next
+    // attempt makes the whole pane flicker.
+    set({ isLoading: true, sessionListRequestId: requestId })
     try {
       const response = await sessionsApi.list(buildSessionListParams(project))
-      if (requestId !== get().sessionListRequestId) return
+      if (generation !== pinSyncGeneration || requestId !== get().sessionListRequestId) return
       const raw = response.sessions
+      // Only server rows can acknowledge a cwd notification. During index
+      // building, mergeSessionList also visits retained local rows.
+      for (const row of raw) {
+        if (pendingSessionWorkDirs.get(row.id) === row.workDir) pendingSessionWorkDirs.delete(row.id)
+      }
+      const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
+      const serverPinnedIds = response.pinnedSessionIds !== undefined
+        ? normalizeProjectKeyList(response.pinnedSessionIds)
+        : null
       const indexStatus = response.index ?? null
-      useSessionRuntimeStore.getState().syncFromSessions(raw)
+      useSessionRuntimeStore.getState().syncFromSessions(raw, runtimeSelections)
       let syncedSessions: SessionListItem[] = []
+      let pinnedToCache: string[] | null = null
       set((state) => {
-        if (requestId !== state.sessionListRequestId) return state
+        if (generation !== pinSyncGeneration || requestId !== state.sessionListRequestId) return state
+        const openSessionIds = getOpenSessionIds()
+        const projectSessionIds = getProjectHistorySessionIds(state.projectHistory)
+        const activePinMutations = pruneObservedPinMutations(requestId)
+        const syncingPinnedIds = new Set(
+          activePinMutations
+            .filter((entry) => entry.pinned)
+            .map((entry) => entry.sessionId),
+        )
+        let nextPinnedSessionIds = state.pinnedSessionIds
+        if (serverPinnedIds !== null) {
+          const hasUnobservedSettledMutation = activePinMutations.some(
+            (entry) => entry.settledAfterRequestId !== null && requestId <= entry.settledAfterRequestId,
+          )
+          hasServerPinnedSync = true
+          if (hasUnobservedSettledMutation && lastServerPinnedSessionIds !== null) {
+            // Keep the strictly newer `PATCH /pin` server snapshot (including
+            // concurrent pins from other clients) instead of downgrading to a
+            // stale `fetchSessions` response.
+            nextPinnedSessionIds = applyPinMutations(lastServerPinnedSessionIds, getInFlightPinMutations())
+          } else {
+            lastServerPinnedSessionIds = serverPinnedIds
+            nextPinnedSessionIds = applyPinMutations(serverPinnedIds, activePinMutations)
+          }
+          if (!sameStringList(nextPinnedSessionIds, state.pinnedSessionIds)) {
+            pinnedToCache = nextPinnedSessionIds
+          }
+        }
+        const nextPinnedSet = new Set(nextPinnedSessionIds)
+        const boundaryPinnedIds = new Set(serverPinnedIds ?? nextPinnedSessionIds)
+        const historicalSessionIds = new Set([...state.historicalSessionIds]
+          .filter((id) => openSessionIds.has(id)))
+        const sessionsWithArchive = state.sessions.map((session) => (
+          archivedIds && Boolean(session.archived) !== archivedIds.has(session.id)
+            ? { ...session, archived: archivedIds.has(session.id) }
+            : session
+        ))
+        // Only explicitly opened history needs metadata outside the recent
+        // page. Closing its tab releases it even while the index is building,
+        // unless it is still loaded in project history or pinned (non-archived).
+        const retainedSessions = sessionsWithArchive.filter((session) => (
+          !state.historicalSessionIds.has(session.id)
+          || historicalSessionIds.has(session.id)
+          || projectSessionIds.has(session.id)
+          || (nextPinnedSet.has(session.id) && !session.archived)
+        ))
+        const incomingSessions = reconcilePendingCreatedSessions(raw, retainedSessions)
+        const incomingIds = new Set(incomingSessions.map((session) => session.id))
+        const retainedHistory = retainedSessions.filter((session) => (
+          (
+            historicalSessionIds.has(session.id)
+            || projectSessionIds.has(session.id)
+            || (syncingPinnedIds.has(session.id) && nextPinnedSet.has(session.id) && !session.archived)
+          ) && !incomingIds.has(session.id)
+        ))
         const sessions = mergeSessionList(
           shouldRetainRenderedSessions(indexStatus)
-            ? [...raw, ...state.sessions]
-            : raw,
+            ? [...incomingSessions, ...retainedSessions]
+            : [...incomingSessions, ...retainedHistory],
           state.sessions,
         )
         syncedSessions = sessions
+        const nonEmptyIds = sessions.filter((session) => session.messageCount > 0).map((session) => session.id)
         return {
           sessions,
+          pinnedSessionIds: nextPinnedSessionIds,
+          historicalSessionIds,
+          locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
+            ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
+            : state.locallyCreatedEmptySessionIds,
+          recentSessionIds: new Set([
+            ...(shouldRetainRenderedSessions(indexStatus) ? state.recentSessionIds : []),
+            ...raw.map((session) => session.id),
+          ]),
+          recentProjectBoundaries: shouldRetainRenderedSessions(indexStatus)
+            ? {}
+            : buildRecentProjectBoundaries(raw, SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT, boundaryPinnedIds),
+          projectSessionTotals: response.projects
+            ? Object.fromEntries(response.projects.map((project) => [project.projectRoot, project.total]))
+            : {},
+          projectArchivedTotals: response.projects
+            ? Object.fromEntries(response.projects.map((project) => [project.projectRoot, project.archivedTotal ?? 0]))
+            : {},
           indexStatus,
           isLoading: indexStatus?.state === 'building' && sessions.length === 0,
         }
       })
+      if (pinnedToCache !== null) {
+        writeStoredSessionPins(pinnedToCache)
+      }
       syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
       if (requestId !== get().sessionListRequestId) return
-      set({ error: (err as Error).message, isLoading: false })
+      console.error('[session-list] refresh failed', err)
+      set({ isLoading: false })
     }
+  },
+
+  loadMoreProjectSessions: async (projectRoot) => {
+    if (!projectRoot) return
+    const previous = get().projectHistory[projectRoot]
+    if (previous?.isLoading || (previous?.initialized && !previous.hasMore)) return
+    const requestId = ++projectHistoryRequestId
+    const controller = new AbortController()
+    const request = { controller, requestId, excludedSessionIds: new Set(previous?.excludedSessionIds) }
+    projectHistoryRequests.set(projectRoot, request)
+    set((state) => ({
+      projectHistory: {
+        ...state.projectHistory,
+        [projectRoot]: {
+          initialized: false,
+          hasMore: true,
+          nextCursor: null,
+          sessionIds: new Set(),
+          ...state.projectHistory[projectRoot],
+          isLoading: true,
+          error: null,
+          requestId,
+        },
+      },
+    }))
+    const isCurrent = () => !controller.signal.aborted &&
+      get().projectHistory[projectRoot]?.requestId === requestId
+    const cursor = previous?.nextCursor
+    try {
+      let response: ProjectSessionHistoryResponse
+      try {
+        response = await sessionsApi.listProjectHistory(
+          cursor
+            ? { projectRoot, limit: PROJECT_HISTORY_PAGE_SIZE, cursor }
+            : initialProjectHistoryParams(projectRoot, get()),
+          { signal: controller.signal },
+        )
+      } catch (error) {
+        if (!isCurrent()) return
+        if (!cursor || !(error instanceof ApiError) || error.status !== 409) throw error
+        // Snapshot cursors can expire. Restart once, keeping visible rows and
+        // discarding the expired cursor even if the replacement request fails.
+        set((state) => ({
+          projectHistory: {
+            ...state.projectHistory,
+            [projectRoot]: { ...state.projectHistory[projectRoot]!, nextCursor: null, initialized: false, hasMore: true },
+          },
+        }))
+        response = await sessionsApi.listProjectHistory(initialProjectHistoryParams(projectRoot, get()), { signal: controller.signal })
+      }
+      if (!isCurrent()) return
+      const incoming = reconcileSessionSnapshots(
+        response.sessions.filter((session) => !request.excludedSessionIds.has(session.id)),
+        get().sessions,
+      )
+      set((state) => {
+        const history = state.projectHistory[projectRoot]
+        if (history?.requestId !== requestId) return state
+        const nonEmptyIds = incoming.filter((session) => session.messageCount > 0).map((session) => session.id)
+        return {
+          sessions: mergeSessionList([...incoming, ...state.sessions], state.sessions),
+          locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
+            ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
+            : state.locallyCreatedEmptySessionIds,
+          projectHistory: {
+            ...state.projectHistory,
+            [projectRoot]: {
+              ...history,
+              sessionIds: new Set([...history.sessionIds, ...incoming.map((session) => session.id)]),
+              nextCursor: response.nextCursor,
+              hasMore: response.nextCursor !== null,
+              initialized: true,
+              isLoading: false,
+              error: null,
+            },
+          },
+        }
+      })
+      syncOpenSessionTabTitles(incoming)
+    } catch (error) {
+      if (!isCurrent()) return
+      set((state) => ({
+        projectHistory: {
+          ...state.projectHistory,
+          [projectRoot]: { ...state.projectHistory[projectRoot]!, isLoading: false, error: error instanceof Error ? error.message : String(error) },
+        },
+      }))
+    } finally {
+      if (projectHistoryRequests.get(projectRoot) === request) projectHistoryRequests.delete(projectRoot)
+    }
+  },
+
+  releaseProjectHistory: (projectRoot) => {
+    projectHistoryRequests.get(projectRoot)?.controller.abort()
+    projectHistoryRequests.delete(projectRoot)
+    set((state) => {
+      const history = state.projectHistory[projectRoot]
+      if (!history) return state
+      const { [projectRoot]: _released, ...projectHistory } = state.projectHistory
+      const openSessionIds = getOpenSessionIds()
+      const historicalSessionIds = new Set([
+        ...state.historicalSessionIds,
+        ...[...history.sessionIds].filter((id) => openSessionIds.has(id)),
+      ])
+      const remainingProjectIds = getProjectHistorySessionIds(projectHistory)
+      const pinnedIds = new Set(state.pinnedSessionIds)
+      return {
+        projectHistory,
+        historicalSessionIds,
+        sessions: state.sessions.filter((session) => (
+          !history.sessionIds.has(session.id) || state.recentSessionIds.has(session.id) ||
+          remainingProjectIds.has(session.id) || historicalSessionIds.has(session.id) ||
+          pinnedIds.has(session.id) || pendingCreatedSessionIds.has(session.id)
+        )),
+      }
+    })
+  },
+
+  hydrateHistoricalSessions: (snapshots, runtimeSelections) => {
+    if (snapshots.length === 0) return []
+    const selected = reconcileSessionSnapshots(snapshots, get().sessions)
+    const selectedIds = new Set(selected.map((session) => session.id))
+    // Hydrate before activating the tab: connecting immediately applies its
+    // runtime selection and the composer reads workspace/permission metadata.
+    useSessionRuntimeStore.getState().syncFromSessions(selected, runtimeSelections)
+    const nonEmptyIds = selected.filter((session) => session.messageCount > 0).map((session) => session.id)
+    set((state) => ({
+      sessions: mergeSessionList([
+        ...selected,
+        ...state.sessions.filter((item) => !selectedIds.has(item.id)),
+      ], state.sessions),
+      historicalSessionIds: new Set([...state.historicalSessionIds, ...selectedIds]),
+      ...(nonEmptyIds.length > 0
+        ? { locallyCreatedEmptySessionIds: removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds) }
+        : {}),
+    }))
+    return selected
+  },
+
+  openHistoricalSession: (session, runtimeSelections) => {
+    const [selected] = get().hydrateHistoricalSessions([session], runtimeSelections)
+    if (!selected) return
+    set({ activeSessionId: selected.id })
+    useTabStore.getState().openTab(selected.id, selected.title)
   },
 
   createSession: async (workDir?: string, options?: CreateSessionOptions) => {
     const requestedPermissionMode = options?.permissionMode ?? getDefaultSessionPermissionMode()
     const { sessionId: id, workDir: resolvedWorkDir } = await sessionsApi.create({
       ...(workDir ? { workDir } : {}),
+      ...(options?.agentProfile ? { agentProfile: options.agentProfile } : {}),
       ...(options?.repository ? { repository: options.repository } : {}),
       ...(requestedPermissionMode ? { permissionMode: requestedPermissionMode } : {}),
+      ...(options?.launchProviderId ? { launchProviderId: options.launchProviderId } : {}),
+      ...(options?.providerId ? { providerId: options.providerId } : {}),
+      ...(options?.modelId ? { modelId: options.modelId } : {}),
+      ...(options?.effortLevel ? { effortLevel: options.effortLevel } : {}),
     })
     invalidateRecentProjectsCache()
     const now = new Date().toISOString()
+    const launchProviderId = options?.launchProviderId ?? options?.providerId
     const optimisticSession: SessionListItem = {
       id,
       title: 'New Session',
@@ -118,14 +740,23 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       projectRoot: resolvedWorkDir ?? workDir ?? null,
       workDirExists: true,
       permissionMode: requestedPermissionMode,
+      agentProfile: options?.agentProfile ?? 'standard',
+      ...(launchProviderId ? { runtimeProviderId: launchProviderId } : {}),
+      ...(options?.modelId ? { runtimeModelId: options.modelId } : {}),
     }
 
-    set((state) => ({
-      sessions: state.sessions.some((session) => session.id === id)
-        ? state.sessions
-        : [optimisticSession, ...state.sessions],
-      activeSessionId: id,
-    }))
+    pendingCreatedSessionIds.add(id)
+    set((state) => {
+      const locallyCreatedEmptySessionIds = new Set(state.locallyCreatedEmptySessionIds)
+      locallyCreatedEmptySessionIds.add(id)
+      return {
+        sessions: state.sessions.some((session) => session.id === id)
+          ? state.sessions
+          : [optimisticSession, ...state.sessions],
+        locallyCreatedEmptySessionIds,
+        activeSessionId: id,
+      }
+    })
 
     void get().fetchSessions()
     return id
@@ -138,19 +769,39 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })
     invalidateRecentProjectsCache()
     const sourceSession = get().sessions.find((session) => session.id === sourceSessionId)
+    const sourceRuntimeSelection = useSessionRuntimeStore.getState().selections[sourceSessionId]
     const now = new Date().toISOString()
+    const runtimeProviderId =
+      result.runtimeProviderId !== undefined
+        ? result.runtimeProviderId
+        : sourceRuntimeSelection?.providerId !== undefined
+          ? sourceRuntimeSelection.providerId
+          : sourceSession?.runtimeProviderId
+    const runtimeModelId =
+      result.runtimeModelId ?? sourceRuntimeSelection?.modelId ?? sourceSession?.runtimeModelId
+    const effortLevel =
+      result.effortLevel ?? sourceRuntimeSelection?.effortLevel ?? sourceSession?.effortLevel
+    const permissionMode = result.permissionMode ?? sourceSession?.permissionMode
     const optimisticSession: SessionListItem = {
       id: result.sessionId,
       title: result.title || 'New Session',
       createdAt: now,
       modifiedAt: now,
-      messageCount: 0,
+      messageCount: typeof result.messageCount === 'number' && result.messageCount > 0
+        ? result.messageCount
+        : Math.max(1, sourceSession?.messageCount ?? 1),
       projectPath: sourceSession?.projectPath ?? '',
       projectRoot: sourceSession?.projectRoot ?? sourceSession?.workDir ?? result.workDir ?? null,
       workDir: result.workDir ?? sourceSession?.workDir ?? null,
       workDirExists: true,
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
+      ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(effortLevel ? { effortLevel } : {}),
     }
 
+    pendingCreatedSessionIds.add(result.sessionId)
+    useSessionRuntimeStore.getState().syncFromSessions([optimisticSession])
     set((state) => ({
       sessions: state.sessions.some((session) => session.id === result.sessionId)
         ? state.sessions.map((session) =>
@@ -171,31 +822,55 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   deleteSession: async (id: string) => {
     await sessionsApi.delete(id)
-    invalidateRecentProjectsCache()
-    useSessionRuntimeStore.getState().clearSelection(id)
-    set((s) => ({
-      sessions: s.sessions.filter((session) => session.id !== id),
-      activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
-      selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, [id]),
-    }))
+    await releaseDeletedSessions([id])
+    removePinMutationsForSessions([id])
+    let nextPinnedToCache: string[] | null = null
+    set((s) => {
+      const nextPinned = s.pinnedSessionIds.filter((pinnedId) => pinnedId !== id)
+      if (nextPinned.length !== s.pinnedSessionIds.length) nextPinnedToCache = nextPinned
+      return {
+        sessions: s.sessions.filter((session) => session.id !== id),
+        historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, [id]),
+        recentSessionIds: removeIdsFromSet(s.recentSessionIds, [id]),
+        pinnedSessionIds: nextPinned,
+        projectHistory: removeProjectHistorySessionIds(s.projectHistory, [id]),
+        activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
+        selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, [id]),
+        sessionListRequestId: ++fetchSessionsRequestId,
+        isLoading: false,
+      }
+    })
+    if (nextPinnedToCache !== null) writeStoredSessionPins(nextPinnedToCache)
   },
 
   deleteSessions: async (ids: string[]) => {
     const sessionIds = [...new Set(ids)].filter(Boolean)
     const result = await sessionsApi.batchDelete(sessionIds)
-    if (result.successes.length > 0) {
-      invalidateRecentProjectsCache()
-    }
-    for (const id of result.successes) {
-      useSessionRuntimeStore.getState().clearSelection(id)
-    }
-    set((s) => ({
-      sessions: s.sessions.filter((session) => !result.successes.includes(session.id)),
-      activeSessionId: s.activeSessionId && result.successes.includes(s.activeSessionId)
-        ? null
-        : s.activeSessionId,
-      selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, result.successes),
-    }))
+    await releaseDeletedSessions(result.successes)
+    removePinMutationsForSessions(result.successes)
+    const removedSet = new Set(result.successes)
+    let nextPinnedToCache: string[] | null = null
+    set((s) => {
+      const nextPinned = removedSet.size > 0
+        ? s.pinnedSessionIds.filter((pinnedId) => !removedSet.has(pinnedId))
+        : s.pinnedSessionIds
+      if (nextPinned.length !== s.pinnedSessionIds.length) nextPinnedToCache = nextPinned
+      return {
+        sessions: s.sessions.filter((session) => !result.successes.includes(session.id)),
+        historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, result.successes),
+        recentSessionIds: removeIdsFromSet(s.recentSessionIds, result.successes),
+        pinnedSessionIds: nextPinned,
+        projectHistory: removeProjectHistorySessionIds(s.projectHistory, result.successes),
+        activeSessionId: s.activeSessionId && result.successes.includes(s.activeSessionId)
+          ? null
+          : s.activeSessionId,
+        selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, result.successes),
+        ...(result.successes.length > 0
+          ? { sessionListRequestId: ++fetchSessionsRequestId, isLoading: false }
+          : {}),
+      }
+    })
+    if (nextPinnedToCache !== null) writeStoredSessionPins(nextPinnedToCache)
     return result
   },
 
@@ -220,8 +895,83 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   })),
   clearSessionSelection: () => set({ selectedSessionIds: new Set() }),
 
+  setSessionArchived: async (id, archived) => {
+    const { failures } = await get().setSessionsArchived([id], archived)
+    if (failures.length > 0) throw failures[0]!.error
+  },
+
+  setSessionsArchived: async (ids, archived) => {
+    const successes: string[] = []
+    const failures: ArchiveSessionsFailure[] = []
+    const restoredSessions: SessionListItem[] = []
+    // One request at a time: each archive is checked against the session's
+    // activity on the server, and a batch must not race its own refresh.
+    for (const id of ids) {
+      try {
+        // The restored row can be older than the sidebar preview and absent
+        // from the cache. Read its metadata before the mutation, so a failed
+        // read leaves the archive intact and a fully loaded project can regain
+        // the actual row.
+        const restored = archived ? null : { ...await sessionsApi.getSummary(id), archived: false }
+        await sessionsApi.setArchived(id, archived)
+        if (restored) restoredSessions.push(restored)
+        successes.push(id)
+      } catch (error) {
+        failures.push({ id, error })
+      }
+    }
+    if (successes.length === 0) return { successes, failures }
+
+    // This is a reversible visibility change. Keep open tabs, workspace state,
+    // runtime selections and connections intact; only delete releases them.
+    if (archived) {
+      for (const id of successes) pendingCreatedSessionIds.delete(id)
+      excludeDeletedProjectSessions(successes)
+    } else {
+      for (const request of projectHistoryRequests.values()) {
+        for (const id of successes) request.excludedSessionIds.delete(id)
+      }
+    }
+    invalidateRecentProjectsCache()
+    const changed = new Set(successes)
+    const openIds = getOpenSessionIds()
+    const restoredIdsByRoot = new Map<string, string[]>()
+    for (const session of restoredSessions) {
+      const root = session.projectRoot || session.workDir || session.projectPath
+      restoredIdsByRoot.set(root, [...restoredIdsByRoot.get(root) ?? [], session.id])
+    }
+    set((state) => ({
+      sessions: archived
+        ? state.sessions.map((session) => changed.has(session.id) ? { ...session, archived } : session)
+        : mergeSessionList([...restoredSessions, ...state.sessions.filter((session) => !changed.has(session.id))], state.sessions),
+      recentSessionIds: archived ? removeIdsFromSet(state.recentSessionIds, successes) : state.recentSessionIds,
+      locallyCreatedEmptySessionIds: archived
+        ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, successes)
+        : state.locallyCreatedEmptySessionIds,
+      historicalSessionIds: successes.some((id) => openIds.has(id))
+        ? new Set([...state.historicalSessionIds, ...successes.filter((id) => openIds.has(id))])
+        : state.historicalSessionIds,
+      selectedSessionIds: removeIdsFromSet(state.selectedSessionIds, successes),
+      projectHistory: archived
+        ? removeProjectHistorySessionIds(state.projectHistory, successes)
+        : Object.fromEntries(Object.entries(state.projectHistory).map(([root, history]) => [root, {
+          ...history,
+          sessionIds: restoredIdsByRoot.has(root)
+            ? new Set([...history.sessionIds, ...restoredIdsByRoot.get(root)!])
+            : history.sessionIds,
+          excludedSessionIds: removeIdsFromSet(history.excludedSessionIds ?? new Set(), successes),
+        }])),
+      // A response begun before this mutation may still contain the old flag.
+      sessionListRequestId: ++fetchSessionsRequestId,
+      isLoading: false,
+    }))
+    await get().fetchSessions()
+    return { successes, failures }
+  },
+
   renameSession: async (id: string, title: string) => {
     await sessionsApi.rename(id, title)
+    pendingSessionTitles.set(id, title)
     set((s) => ({
       sessions: s.sessions.map((session) =>
         session.id === id ? { ...session, title } : session,
@@ -230,11 +980,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   updateSessionTitle: (id, title) => {
-    set((s) => ({
-      sessions: s.sessions.map((session) =>
-        session.id === id ? { ...session, title } : session,
-      ),
-    }))
+    const normalizedTitle = title.trim()
+    if (!normalizedTitle) return
+    pendingSessionTitles.set(id, normalizedTitle)
+    set((s) => {
+      let changed = false
+      const sessions = s.sessions.map((session) => {
+        if (session.id !== id || session.title === normalizedTitle) return session
+        changed = true
+        return { ...session, title: normalizedTitle }
+      })
+      return changed ? { sessions } : s
+    })
   },
 
   updateSessionMessageCount: (id, messageCount) => {
@@ -242,6 +999,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessions: s.sessions.map((session) =>
         session.id === id ? { ...session, messageCount } : session,
       ),
+      ...(messageCount > 0 && s.locallyCreatedEmptySessionIds.has(id)
+        ? { locallyCreatedEmptySessionIds: removeIdsFromSet(s.locallyCreatedEmptySessionIds, [id]) }
+        : {}),
     }))
   },
 
@@ -250,6 +1010,27 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessions: s.sessions.map((session) =>
         session.id === id ? { ...session, permissionMode: mode } : session,
       ),
+    }))
+  },
+
+  updateSessionWorkDir: (id, workDir) => {
+    if (!workDir.trim()) return
+    pendingSessionWorkDirs.set(id, workDir)
+    if (get().sessions.find(row => row.id === id)?.workDir === workDir) return
+    sessionsApi.invalidateGitInfo(id)
+    set((state) => {
+      const session = state.sessions.find(row => row.id === id)
+      if (!session || session.workDir === workDir) return state
+      return { sessions: state.sessions.map(row => row.id === id
+        ? { ...row, workDir, workDirExists: true, workspaceState: 'available' as const }
+        : row) }
+    })
+  },
+
+  clearLocallyCreatedEmptySession: (id) => {
+    if (!get().locallyCreatedEmptySessionIds.has(id)) return
+    set((s) => ({
+      locallyCreatedEmptySessionIds: removeIdsFromSet(s.locallyCreatedEmptySessionIds, [id]),
     }))
   },
 
@@ -263,15 +1044,142 @@ function removeIdsFromSet(selected: Set<string>, ids: string[]): Set<string> {
   return next
 }
 
+function getOpenSessionIds(): Set<string> {
+  return new Set(useTabStore.getState().tabs.flatMap((tab) => tab.type === 'session' ? [tab.sessionId] : []))
+}
+
+function getProjectHistorySessionIds(projectHistory: Record<string, ProjectHistoryState>): Set<string> {
+  return new Set(Object.values(projectHistory).flatMap((history) => [...history.sessionIds]))
+}
+
+function initialProjectHistoryParams(
+  projectRoot: string,
+  state: Pick<SessionStore, 'recentProjectBoundaries'>,
+): ProjectSessionHistoryParams {
+  // Only the recent page forms a contiguous prefix. An individually restored
+  // old tab cannot serve as the boundary without skipping the history gap.
+  return {
+    projectRoot,
+    limit: PROJECT_HISTORY_PAGE_SIZE,
+    ...state.recentProjectBoundaries[projectRoot],
+  }
+}
+
+function buildRecentProjectBoundaries(
+  sessions: SessionListItem[],
+  perProjectLimit = SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT,
+  pinnedSessionIds: ReadonlySet<string> = new Set(),
+): Record<string, RecentProjectBoundary> {
+  // Sidebar previews hydrate up to `perProjectLimit` unpinned rows per project
+  // separately from pinned rows. Exclude pinned rows before anchoring the
+  // history cursor so an older pinned row never skips unpinned history when
+  // fewer than `perProjectLimit` unpinned rows hydrate, and pinning the newest
+  // rows never forces redundant re-paging.
+  const grouped = new Map<string, Array<{ id: string; modifiedAt: string; timestamp: number }>>()
+  for (const session of sessions) {
+    if (pinnedSessionIds.has(session.id)) continue
+    const root = session.projectRoot || session.workDir || session.projectPath
+    const timestamp = Date.parse(session.modifiedAt)
+    if (!root || !Number.isFinite(timestamp)) continue
+    const items = grouped.get(root)
+    const entry = { id: session.id, modifiedAt: session.modifiedAt, timestamp }
+    if (items) items.push(entry)
+    else grouped.set(root, [entry])
+  }
+
+  const boundaries: Record<string, RecentProjectBoundary> = {}
+  for (const [root, items] of grouped) {
+    items.sort((a, b) => b.timestamp - a.timestamp || a.id.localeCompare(b.id))
+    const tail = items[Math.min(items.length, perProjectLimit) - 1]
+    if (tail) {
+      boundaries[root] = { beforeModifiedAt: tail.modifiedAt, beforeId: tail.id }
+    }
+  }
+  return boundaries
+}
+
+function isSessionOlderThanBoundary(
+  session: SessionListItem,
+  boundary: RecentProjectBoundary,
+): boolean {
+  const boundaryTime = Date.parse(boundary.beforeModifiedAt)
+  const sessionTime = Date.parse(session.modifiedAt)
+  if (!Number.isFinite(boundaryTime) || !Number.isFinite(sessionTime)) return false
+  return session.id !== boundary.beforeId && (
+    sessionTime < boundaryTime
+    || (sessionTime === boundaryTime && session.id.localeCompare(boundary.beforeId) > 0)
+  )
+}
+
+async function releaseDeletedSessions(ids: string[]): Promise<void> {
+  if (!ids.length) return
+  // chatStore uses sessionStore to update titles during live turns.
+  const [{ useChatStore }, { useTeamPlanStore }, { useTeamStore }] = await Promise.all([
+    import('./chatStore'),
+    import('./teamPlanStore'),
+    import('./teamStore'),
+  ])
+  for (const id of ids) {
+    useChatStore.getState().markSessionCompletionRead(id)
+    useSessionStore.getState().clearLocallyCreatedEmptySession(id)
+    useTeamPlanStore.getState().clearSession?.(id)
+    useTeamStore.getState().clearSessionState?.(id, { closeCompanionTabs: true })
+    releaseWorkspaceSession(id)
+    pendingCreatedSessionIds.delete(id)
+    pendingSessionTitles.delete(id)
+    pendingSessionWorkDirs.delete(id)
+    useSessionRuntimeStore.getState().clearSelection(id)
+  }
+  invalidateRecentProjectsCache()
+  useTabStore.getState().markSessionsDeleted(ids)
+  excludeDeletedProjectSessions(ids)
+}
+
+function excludeDeletedProjectSessions(ids: string[]): void {
+  for (const request of projectHistoryRequests.values()) {
+    for (const id of ids) request.excludedSessionIds.add(id)
+  }
+}
+
+function removeProjectHistorySessionIds(
+  projectHistory: Record<string, ProjectHistoryState>,
+  ids: string[],
+): Record<string, ProjectHistoryState> {
+  if (ids.length === 0) return projectHistory
+  return Object.fromEntries(Object.entries(projectHistory).map(([root, history]) => [
+    root,
+    {
+      ...history,
+      sessionIds: removeIdsFromSet(history.sessionIds, ids),
+      excludedSessionIds: new Set([...(history.excludedSessionIds ?? []), ...ids]),
+    },
+  ]))
+}
+
 function buildSessionListParams(project: string | undefined) {
   return project
-    ? { project, limit: SESSION_LIST_LIMIT }
-    : { limit: SESSION_LIST_LIMIT }
+    ? { project, limit: SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT }
+    : { view: 'sidebar' as const, perProjectLimit: SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT }
 }
 
 function getDefaultSessionPermissionMode(): PermissionMode | undefined {
   const mode = useSettingsStore.getState().permissionMode
   return mode === 'default' ? undefined : mode
+}
+
+export function reconcileSessionSnapshots(
+  snapshots: SessionListItem[],
+  currentSessions: SessionListItem[],
+): SessionListItem[] {
+  const currentById = new Map(currentSessions.map((session) => [session.id, session]))
+  // History pages and tab restoration both outlive sidebar refreshes. Keep
+  // newer local data, including metadata edits with unchanged activity time.
+  return snapshots.map((snapshot) => {
+    const current = currentById.get(snapshot.id)
+    return current && sessionModifiedTime(current) >= sessionModifiedTime(snapshot)
+      ? (snapshot.archived !== undefined ? { ...current, archived: snapshot.archived } : current)
+      : snapshot
+  })
 }
 
 function mergeSessionList(
@@ -283,7 +1191,7 @@ function mergeSessionList(
 
   for (const item of incoming) {
     const current = currentById.get(item.id)
-    const candidate = preserveLocalTitle(current, item)
+    const candidate = applyPendingSessionWorkDir(applyPendingSessionTitle(preserveLocalTitle(current, item)))
     const existing = byId.get(candidate.id)
     if (!existing || sessionModifiedTime(candidate) > sessionModifiedTime(existing)) {
       byId.set(candidate.id, candidate)
@@ -291,6 +1199,36 @@ function mergeSessionList(
   }
 
   return [...byId.values()].sort((a, b) => sessionModifiedTime(b) - sessionModifiedTime(a))
+}
+
+function applyPendingSessionWorkDir(session: SessionListItem): SessionListItem {
+  const workDir = pendingSessionWorkDirs.get(session.id)
+  if (!workDir) return session
+  if (session.workDir === workDir) return session
+  return { ...session, workDir, workDirExists: true, workspaceState: 'available' }
+}
+
+function applyPendingSessionTitle(session: SessionListItem): SessionListItem {
+  const pendingTitle = pendingSessionTitles.get(session.id)
+  if (!pendingTitle) return session
+  if (session.title === pendingTitle) {
+    pendingSessionTitles.delete(session.id)
+    return session
+  }
+  return { ...session, title: pendingTitle }
+}
+
+function reconcilePendingCreatedSessions(
+  incoming: SessionListItem[],
+  current: SessionListItem[],
+): SessionListItem[] {
+  const incomingIds = new Set(incoming.map((session) => session.id))
+  for (const id of incomingIds) pendingCreatedSessionIds.delete(id)
+
+  const pending = current.filter((session) => (
+    pendingCreatedSessionIds.has(session.id) && !incomingIds.has(session.id)
+  ))
+  return pending.length > 0 ? [...incoming, ...pending] : incoming
 }
 
 function shouldRetainRenderedSessions(indexStatus: LocalIndexStatus | null): boolean {
