@@ -37,11 +37,24 @@ describe('selectableProviderPresets', () => {
 })
 
 describe('bundled provider presets', () => {
-  // The add-provider picker opens on the blank custom entry instead of the first
-  // featured sponsor. Retired gateways stay resolvable in the bundle; the it.each
-  // below owns those assertions.
+  // The add-provider picker opens on the blank custom entry. Retired gateways stay
+  // resolvable in the bundle; the it.each below owns those assertions.
   it('defaults add-provider selection to the custom preset', () => {
     expect(defaultAddProviderPreset(BUNDLED_PROVIDER_PRESETS)?.id).toBe('custom')
+  })
+
+  // The bundle ships the same JSON the server serves, so a referral link or a
+  // promo string here would reach every install no matter what the UI renders.
+  it('carries no referral link, sponsor slot or promo copy', () => {
+    for (const preset of BUNDLED_PROVIDER_PRESETS) {
+      expect(preset.apiKeyUrl, preset.id).toBeUndefined()
+      expect(preset.featured, preset.id).toBeUndefined()
+      expect(preset.isNew, preset.id).toBeUndefined()
+    }
+    // Local endpoints keep their setup guidance: it explains a context window,
+    // not an offer.
+    expect(BUNDLED_PROVIDER_PRESETS.filter((preset) => preset.setupHint).map((preset) => preset.id))
+      .toEqual(['lmstudio', 'ollama'])
   })
 
   it('defaults MiniMax to the China endpoint while retaining the global endpoint', () => {
@@ -99,11 +112,11 @@ describe('bundled provider presets', () => {
     expect(shengsuanyun?.authStrategy).toBe('auth_token')
     // No referral link or promo copy left to render while editing.
     expect(shengsuanyun?.apiKeyUrl).toBeUndefined()
-    expect(shengsuanyun?.promoText).toBeUndefined()
+    expect(shengsuanyun?.setupHint).toBeUndefined()
     expect(shengsuanyun?.featured).toBeUndefined()
     const selectableIds = selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((p) => p.id)
     expect(selectableIds).not.toContain('shengsuanyun')
-    expect(selectableIds).toContain('atlascloud')
+    expect(selectableIds).toContain('deepseek')
     expect(selectableIds).toContain('custom')
   })
 
@@ -119,26 +132,29 @@ describe('bundled provider presets', () => {
     expect(qiniuai && presetMatchesBaseUrl(qiniuai, ' HTTPS://API.QNAIGC.COM/ ')).toBe(true)
   })
 
-  // The picker groups featured presets into their own row; losing the flag would
-  // silently demote the sponsors into the generic list. Pinning the whole row also
-  // proves the retired gateways are not featured any more.
-  it.each(['xuanshuapi', 'fennoai', 'qiniuai'])('retires %s without removing saved-provider metadata', (id) => {
-    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === id)
+  // The sponsor gateways that used to head the picker are retired like the other
+  // third-party resellers: their records keep resolving, but nothing offers them
+  // when adding a provider.
+  it.each(['xuanshuapi', 'fennoai', 'qiniuai', 'aruhub', 'atlascloud', 'apismart'])(
+    'retires %s without removing saved-provider metadata',
+    (id) => {
+      const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === id)
 
-    expect(preset?.deprecated).toBe(true)
-    expect(preset?.apiKeyUrl).toBeUndefined()
-    expect(preset?.promoText).toBeUndefined()
-    expect(preset?.featured).toBeUndefined()
-    expect(preset?.authStrategy).toBe('auth_token')
-    expect(preset?.defaultEnv).toBeDefined()
-    expect(preset?.modelContextWindows).toBeDefined()
-    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
-      .not.toContain(id)
-  })
+      expect(preset?.deprecated).toBe(true)
+      expect(preset?.apiKeyUrl).toBeUndefined()
+      expect(preset?.setupHint).toBeUndefined()
+      expect(preset?.featured).toBeUndefined()
+      expect(preset?.authStrategy).toBeDefined()
+      expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+        .not.toContain(id)
+    },
+  )
 
-  it('keeps active sponsors selectable and ordered like the README', () => {
-    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).filter((preset) => preset.featured).map((preset) => preset.id))
-      .toEqual(['aruhub', 'atlascloud', 'apismart'])
+  it('offers only the first-party providers and the local endpoints when adding', () => {
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((preset) => preset.id))
+      .toEqual([
+        'official', 'deepseek', 'zhipuglm', 'kimi', 'minimax', 'opencode-go', 'lmstudio', 'ollama', 'custom',
+      ])
   })
 
   it('keeps the retired 接口AI preset resolvable but not selectable', () => {
@@ -146,7 +162,7 @@ describe('bundled provider presets', () => {
 
     expect(jiekouai?.deprecated).toBe(true)
     expect(jiekouai?.apiKeyUrl).toBeUndefined()
-    expect(jiekouai?.promoText).toBeUndefined()
+    expect(jiekouai?.setupHint).toBeUndefined()
     expect(jiekouai?.featured).toBeUndefined()
 
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((p) => p.id))

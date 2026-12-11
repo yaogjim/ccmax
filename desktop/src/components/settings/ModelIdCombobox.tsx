@@ -7,13 +7,34 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react'
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, CircleAlert, CircleCheck, FlaskConical } from 'lucide-react'
 
 import { IconButton } from '@/components/ui/IconButton'
 import { FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES, fieldStateClasses } from '@/components/ui/Input'
 import { useDismissable } from '@/hooks/useDismissable'
 import { cx } from '@/lib/cx'
 import type { ProviderModelGroup } from '@/lib/providerModels'
+
+/**
+ * Per-model connectivity probe shown on the fetched-list rows.
+ *
+ * A provider's model list is the only place where the models a user has not
+ * picked yet are visible, so testing them has to happen here: probing is what
+ * separates "this gateway publishes the model" from "my key can actually call
+ * it". The probe never changes the selected value.
+ */
+export type ModelProbeControls = {
+  /** The model the current probe belongs to, or null when none ran yet. */
+  modelId: string | null
+  loading: boolean
+  /** Undefined until the probe for `modelId` produced a result. */
+  succeeded?: boolean
+  /** Accessible name for one row's button; receives that row's model id. */
+  label: (modelId: string) => string
+  onProbe: (modelId: string) => void
+  /** Set while the form cannot probe at all (no base URL or key yet). */
+  disabled?: boolean
+}
 
 type ModelIdComboboxProps = {
   label: string
@@ -25,6 +46,7 @@ type ModelIdComboboxProps = {
   noMatchesLabel: string
   moreResultsLabel: string
   required?: boolean
+  modelProbe?: ModelProbeControls
 }
 
 const MAX_VISIBLE_MODELS = 100
@@ -39,6 +61,7 @@ export function ModelIdCombobox({
   noMatchesLabel,
   moreResultsLabel,
   required = false,
+  modelProbe,
 }: ModelIdComboboxProps) {
   const inputId = useId()
   const listId = `${inputId}-models`
@@ -275,34 +298,68 @@ export function ModelIdCombobox({
                     const index = optionIndexById.get(model.id) ?? -1
                     const selected = model.id === value
                     const active = index === activeIndex
+                    // A probe result only describes the model it was run for, so
+                    // every other row stays on the neutral test icon.
+                    const probe = modelProbe && modelProbe.modelId === model.id ? modelProbe : null
+                    const ProbeIcon = probe?.loading
+                      ? FlaskConical
+                      : probe?.succeeded === true
+                        ? CircleCheck
+                        : probe?.succeeded === false
+                          ? CircleAlert
+                          : FlaskConical
                     return (
-                      <button
-                        ref={(node) => {
-                          optionRefs.current[index] = node
-                        }}
+                      <div
                         key={model.id}
-                        id={`${listId}-${index}`}
-                        type="button"
-                        role="option"
-                        tabIndex={-1}
-                        aria-selected={selected}
-                        onPointerDown={(event) => event.preventDefault()}
                         onMouseEnter={() => setActiveIndex(index)}
-                        onClick={() => selectModel(model.id)}
                         className={cx(
-                          'flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px] outline-none transition-colors duration-150',
+                          'flex items-center gap-0.5 rounded-[var(--radius-sm)] transition-colors duration-150',
                           active
-                            ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]'
+                            ? 'bg-[var(--color-surface-hover)]'
                             : selected
-                              ? 'bg-[var(--color-model-option-selected-bg)] text-[var(--color-text-primary)]'
-                              : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]',
+                              ? 'bg-[var(--color-model-option-selected-bg)]'
+                              : 'hover:bg-[var(--color-surface-hover)]',
                         )}
                       >
-                        <span className="min-w-0 flex-1 truncate font-mono text-xs">{model.id}</span>
-                        {selected && (
-                          <Check size={14} strokeWidth={2} aria-hidden="true" className="flex-none text-[var(--color-brand)]" />
+                        <button
+                          ref={(node) => {
+                            optionRefs.current[index] = node
+                          }}
+                          id={`${listId}-${index}`}
+                          type="button"
+                          role="option"
+                          tabIndex={-1}
+                          aria-selected={selected}
+                          onPointerDown={(event) => event.preventDefault()}
+                          onClick={() => selectModel(model.id)}
+                          className={cx(
+                            'flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px] outline-none',
+                            active || selected
+                              ? 'text-[var(--color-text-primary)]'
+                              : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+                          )}
+                        >
+                          <span className="min-w-0 flex-1 truncate font-mono text-xs">{model.id}</span>
+                          {selected && (
+                            <Check size={14} strokeWidth={2} aria-hidden="true" className="flex-none text-[var(--color-brand)]" />
+                          )}
+                        </button>
+                        {modelProbe && (
+                          <IconButton
+                            icon={<ProbeIcon size={13} strokeWidth={1.75} aria-hidden="true" />}
+                            label={modelProbe.label(model.id)}
+                            showTooltip={false}
+                            size="xs"
+                            tone={probe?.succeeded === false ? 'danger' : 'muted'}
+                            loading={probe?.loading}
+                            disabled={modelProbe.disabled}
+                            tabIndex={-1}
+                            onPointerDown={(event) => event.preventDefault()}
+                            onClick={() => modelProbe.onProbe(model.id)}
+                            className="mr-1"
+                          />
                         )}
-                      </button>
+                      </div>
                     )
                   })}
                 </div>

@@ -152,8 +152,32 @@ describe('settingsNavigationStore', () => {
     expect(updateSettingsNavigationPreferences).toHaveBeenLastCalledWith({ trace: true })
     expect(useSettingsNavigationStore.getState().preferences.trace).toBe(true)
     expect(useSettingsNavigationStore.getState().saveError).toBeNull()
+    // The preference is real, but it opens no Settings pane: it is the gate on
+    // the session's 对话 / 轨迹 switch.
+    expect(useSettingsNavigationStore.getState().isTrajectoryViewEnabled()).toBe(true)
     expect(useSettingsNavigationStore.getState().isSettingsTabVisible('trace')).toBe(false)
     expect(useSettingsNavigationStore.getState().resolveVisibleSettingsTab('trace')).toBe(FALLBACK_SETTINGS_TAB)
+  })
+
+  it('keeps the trajectory entry off until the preference is turned on', async () => {
+    expect(useSettingsNavigationStore.getState().isTrajectoryViewEnabled()).toBe(false)
+
+    resetSettingsNavigationStore({
+      preferences: { trace: true },
+      hydrated: true,
+    })
+
+    expect(useSettingsNavigationStore.getState().isTrajectoryViewEnabled()).toBe(true)
+  })
+
+  it('keeps About closed even when a stored preference says otherwise', () => {
+    resetSettingsNavigationStore({
+      preferences: { about: true },
+      hydrated: true,
+    })
+
+    expect(useSettingsNavigationStore.getState().isSettingsTabVisible('about')).toBe(false)
+    expect(useSettingsNavigationStore.getState().resolveVisibleSettingsTab('about')).toBe(FALLBACK_SETTINGS_TAB)
   })
 
   it('persists skill market visibility and URL, and closes the market tab when hidden', async () => {

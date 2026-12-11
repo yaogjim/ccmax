@@ -7,6 +7,11 @@ import {
 import { MARKET_TAB_ID, useTabStore } from './tabStore'
 import { useUIStore, type SettingsTab } from './uiStore'
 
+/**
+ * Every preference the System switch list can turn on or off. Two of these are
+ * not Settings panes: `trace` gates the session's 对话 / 轨迹 switch, and
+ * `about` is locked off (see `LOCKED_SETTINGS_TABS`).
+ */
 export const OPTIONAL_SETTINGS_TABS = [
   'h5Access',
   'terminal',
@@ -19,6 +24,13 @@ export const OPTIONAL_SETTINGS_TABS = [
 
 export type OptionalSettingsTab = typeof OPTIONAL_SETTINGS_TABS[number]
 
+/**
+ * Panes the app has switched off for good. They stay in the System switch list
+ * — as a disabled switch — so the removal is visible rather than silent, and a
+ * stored `true` from an older build is ignored instead of resurrecting the pane.
+ */
+export const LOCKED_SETTINGS_TABS = ['about'] as const
+
 export const DEFAULT_SETTINGS_NAVIGATION_PREFERENCES: DesktopSettingsNavigationPreferences = {
   terminal: false,
   adapters: false,
@@ -29,13 +41,17 @@ export const DEFAULT_SETTINGS_NAVIGATION_PREFERENCES: DesktopSettingsNavigationP
   h5Access: false,
 }
 
+/**
+ * The "show every optional menu" fixture for tests. `trace` and `about` stay
+ * false: `trace` has no pane to show, and `about` cannot be turned on at all.
+ */
 export const VISIBLE_SETTINGS_NAVIGATION_PREFERENCES: DesktopSettingsNavigationPreferences = {
   terminal: true,
   adapters: true,
   pets: true,
-  trace: true,
+  trace: false,
   diagnostics: true,
-  about: true,
+  about: false,
   h5Access: true,
 }
 
@@ -62,12 +78,34 @@ type SettingsNavigationState = {
   setSkillMarketVisible: (visible: boolean) => Promise<void>
   setSkillMarketUrl: (url: string) => Promise<boolean>
   isSettingsTabVisible: (tab: SettingsTab) => boolean
+  isTrajectoryViewEnabled: () => boolean
   isSkillMarketVisible: () => boolean
   resolveVisibleSettingsTab: (tab: SettingsTab) => SettingsTab
 }
 
 function isOptionalSettingsTab(tab: SettingsTab): tab is OptionalSettingsTab {
   return (OPTIONAL_SETTINGS_TABS as readonly string[]).includes(tab)
+}
+
+export function isLockedSettingsTab(tab: SettingsTab): boolean {
+  return (LOCKED_SETTINGS_TABS as readonly string[]).includes(tab)
+}
+
+/**
+ * Whether the Settings rail may open `tab`.
+ *
+ * Pure so the rail can recompute it from the subscribed preference map and
+ * repaint the moment a switch in System is flipped. `trace` is never a pane any
+ * more — its preference now gates the session's 对话 / 轨迹 switch — and a
+ * locked pane stays shut whatever the stored value says.
+ */
+export function isSettingsTabVisibleIn(
+  preferences: DesktopSettingsNavigationPreferences,
+  tab: SettingsTab,
+): boolean {
+  if (isLockedSettingsTab(tab) || tab === 'trace') return false
+  if (!isOptionalSettingsTab(tab)) return true
+  return preferences[tab]
 }
 
 function applyVisibleSettingsTab(tab: SettingsTab): SettingsTab {
@@ -135,6 +173,9 @@ export const useSettingsNavigationStore = create<SettingsNavigationState>((set, 
   },
 
   setTabVisible: async (tab, visible) => {
+    // A locked pane has no switch to flip it on; ignore the call rather than
+    // persist a value the resolver would refuse to honour.
+    if (isLockedSettingsTab(tab)) return
     const current = get().preferences
     if (current[tab] === visible) return
 
@@ -210,11 +251,9 @@ export const useSettingsNavigationStore = create<SettingsNavigationState>((set, 
     }
   },
 
-  isSettingsTabVisible: (tab) => {
-    if (tab === 'trace') return false
-    if (!isOptionalSettingsTab(tab)) return true
-    return get().preferences[tab]
-  },
+  isSettingsTabVisible: (tab) => isSettingsTabVisibleIn(get().preferences, tab),
+
+  isTrajectoryViewEnabled: () => get().preferences.trace,
 
   isSkillMarketVisible: () => get().skillMarket.visible,
 

@@ -36,6 +36,7 @@ import { ChatInput } from '../components/chat/ChatInput'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
 import { TrajectoryLinkContext } from '../components/trajectory/TrajectoryLinkContext'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
+import { useSettingsNavigationStore } from '../stores/settingsNavigationStore'
 import {
   SessionChatHeader,
   SessionChatSurface,
@@ -365,9 +366,15 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const chatState = sessionState?.chatState ?? 'idle'
   const trajectoryMode = useTrajectoryViewStore((state) => activeTabId ? state.modes[activeTabId] === 'trajectory' : false)
   const trajectoryOpened = useTrajectoryViewStore((state) => activeTabId ? state.opened[activeTabId] === true : false)
-  const trajectoryLink = useMemo(() => (activeTabId ? { sessionId: activeTabId } : null), [activeTabId])
+  // The 对话 / 轨迹 switch is off until the user turns on 调用轨迹 in System, so a
+  // fresh install lands on the chat with no trace surface at all.
+  const trajectoryEnabled = useSettingsNavigationStore((s) => s.isTrajectoryViewEnabled())
+  const trajectoryLink = useMemo(
+    () => (activeTabId && trajectoryEnabled ? { sessionId: activeTabId } : null),
+    [activeTabId, trajectoryEnabled],
+  )
   // Mobile has no header to switch from, and a ledger plus detail pane does not fit a phone.
-  const showTrajectory = trajectoryMode && !isMobileLayout
+  const showTrajectory = trajectoryMode && trajectoryEnabled && !isMobileLayout
   const tokenUsage = sessionState?.tokenUsage ?? { input_tokens: 0, output_tokens: 0 }
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(sessionState?.backgroundAgentTasks)
   const stoppingBackgroundTaskIds = sessionState?.stoppingBackgroundTaskIds
@@ -950,7 +957,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   compact={showRightPanel}
                   metadata={headerMetadata}
                   actions={<>
-                    {activeTabId && <TrajectoryViewSwitch sessionId={activeTabId} />}
+                    {activeTabId && trajectoryEnabled && <TrajectoryViewSwitch sessionId={activeTabId} />}
                     <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />
                   </>}
@@ -1005,7 +1012,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   </TrajectoryLinkContext.Provider>
                 )}
               </div>
-              {trajectoryOpened && activeTabId && !isMobileLayout ? (
+              {trajectoryOpened && trajectoryEnabled && activeTabId && !isMobileLayout ? (
                 <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">
                   <Suspense fallback={<LoadingState label={t('common.loading')} variant="inline" size="md" className="flex-1" />}>
                     <TrajectoryView

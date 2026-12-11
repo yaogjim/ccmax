@@ -8,7 +8,7 @@ import { useUIStore } from '../stores/uiStore'
 import { useUpdateStore } from '../stores/updateStore'
 import type { ProviderModelsResult, SavedProvider } from '../types/provider'
 import type { ProviderPreset } from '../types/providerPreset'
-import type { AppMode, ChatSendBehavior, PermissionMode, ThemeMode, UpdateProxySettings } from '../types/settings'
+import type { AppMode, ChatSendBehavior, PermissionMode, ThemeMode } from '../types/settings'
 import { browserHost } from '../lib/desktopHost/browserHost'
 import { settingsApi } from '../api/settings'
 import { showOptionalSettingsMenus } from '../stores/settingsNavigationTestUtils'
@@ -73,7 +73,7 @@ const ZHIPU_REGIONAL_PRESET: ProviderPreset = {
   needsApiKey: true,
   websiteUrl: 'https://open.bigmodel.cn',
   apiKeyUrl: 'https://www.bigmodel.cn/api-keys',
-  promoText: 'Mainland China promotion',
+  setupHint: 'Mainland China promotion',
 }
 
 vi.mock('../api/agents', () => ({
@@ -486,11 +486,12 @@ describe('Settings > General tab', () => {
     expect(rail).toContainElement(activeItem)
     expect(rail.className).toContain('w-[216px]')
     expect(rail.className).toContain('px-2.5')
-    // The rail opens with its own small title, and "About" sits apart below a rule.
+    // The rail opens with its own small title. About is closed for good, so the
+    // rule-and-tail that used to hold it is gone: the enabled menus end the rail.
     expect(within(rail).getByText('Settings')).toBeInTheDocument()
-    const about = within(rail).getByRole('button', { name: 'About' })
-    const diagnostics = within(rail).getByRole('button', { name: 'Diagnostics' })
-    expect((diagnostics.compareDocumentPosition(about) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+    expect(within(rail).queryByRole('button', { name: 'About' })).not.toBeInTheDocument()
+    const lastRailEntry = within(rail).getByRole('button', { name: 'Diagnostics' })
+    expect(lastRailEntry).toBeInTheDocument()
   })
 
   it('titles each pane with its rail label', () => {
@@ -2463,8 +2464,8 @@ describe('Settings > Providers tab', () => {
       const regionTrigger = within(dialog).getByRole('button', { name: /China mainland/ })
       const baseUrlInput = within(dialog).getByRole('textbox', { name: /Base URL/i })
       expect(baseUrlInput).toHaveValue('https://open.bigmodel.cn/api/anthropic')
-      expect(within(dialog).getByRole('button', { name: /Get API Key/i })).toBeInTheDocument()
-      expect(within(dialog).getByRole('button', { name: 'Mainland China promotion' })).toBeInTheDocument()
+      expect(within(dialog).queryByRole('button', { name: /Get API Key/i })).not.toBeInTheDocument()
+      expect(within(dialog).getByText('Mainland China promotion')).toBeInTheDocument()
 
       fireEvent.click(regionTrigger)
       fireEvent.click(within(dialog).getByRole('option', { name: /Global/ }))
@@ -3704,151 +3705,33 @@ describe('Settings > Providers tab', () => {
   })
 })
 
-describe('Settings > About tab', () => {
+/**
+ * 关于 is closed for good: the pane is still in the codebase, and its switch in
+ * System is visible but disabled. So the rail must never offer it, and a stored
+ * or pending request for it has to land on System instead of opening the pane.
+ * The pane's own behaviour is covered in `pages/settings/AboutSettings.test.tsx`,
+ * which renders it directly.
+ */
+describe('Settings > closed About pane', () => {
   beforeEach(() => {
     showOptionalSettingsMenus({ about: true })
+    useSettingsStore.setState({ locale: 'en' })
+  })
+
+  it('never offers About in the rail, even when the stored preference says to', () => {
+    useUIStore.setState({ activeSettingsTab: 'general', pendingSettingsTab: null })
+    render(<Settings />)
+
+    const rail = screen.getByTestId('settings-navigation')
+    expect(within(rail).queryByRole('button', { name: 'About' })).not.toBeInTheDocument()
+  })
+
+  it('lands a pending About request on System', async () => {
     useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: 'about' })
-    useSettingsStore.setState({
-      locale: 'en',
-      updateProxy: { mode: 'system', url: '' },
-      setUpdateProxy: vi.fn().mockImplementation(async (next: UpdateProxySettings) => {
-        useSettingsStore.setState({ updateProxy: next })
-      }),
-    })
-    useUpdateStore.setState({
-      status: 'available',
-      availableVersion: '0.1.5',
-      releaseNotes: '# Claude Code Haha v0.1.5\n\n- Fixed updater rendering\n- Added markdown support',
-      progressPercent: 0,
-      downloadedBytes: 0,
-      totalBytes: null,
-      error: null,
-      checkedAt: null,
-      shouldPrompt: true,
-      initialize: vi.fn().mockResolvedValue(undefined),
-      checkForUpdates: vi.fn().mockResolvedValue(null),
-      installUpdate: vi.fn().mockResolvedValue(undefined),
-      dismissPrompt: vi.fn(),
-    })
-  })
-
-  it('renders release notes with markdown formatting', async () => {
     render(<Settings />)
 
-    expect(await screen.findByRole('heading', { name: 'Claude Code Haha v0.1.5' })).toBeInTheDocument()
-    expect(screen.getByText('Fixed updater rendering')).toBeInTheDocument()
-    expect(screen.getByText('Added markdown support')).toBeInTheDocument()
-  })
-
-  it('does not show a fake fallback app version when desktop version IPC fails', async () => {
-    window.desktopHost = {
-      ...browserHost,
-      kind: 'electron',
-      isDesktop: true,
-      capabilities: {
-        ...browserHost.capabilities,
-        updates: true,
-      },
-      app: {
-        ...browserHost.app,
-        getVersion: vi.fn().mockRejectedValue(new Error('version IPC failed')),
-      },
-    }
-    useUpdateStore.setState({
-      status: 'up-to-date',
-      availableVersion: null,
-      releaseNotes: null,
-      progressPercent: 0,
-      downloadedBytes: 0,
-      totalBytes: null,
-      error: null,
-      checkedAt: Date.now(),
-      shouldPrompt: false,
-      initialize: vi.fn().mockResolvedValue(undefined),
-      checkForUpdates: vi.fn().mockResolvedValue(null),
-      installUpdate: vi.fn().mockResolvedValue(undefined),
-      dismissPrompt: vi.fn(),
-    })
-
-    render(<Settings />)
-
-    expect(await screen.findByText('Unknown')).toBeInTheDocument()
-    expect(screen.queryByText('0.1.0')).not.toBeInTheDocument()
-  })
-
-  it('shows downloaded bytes instead of a fake zero percent when total size is unknown', async () => {
-    useUpdateStore.setState({
-      status: 'downloading',
-      availableVersion: '0.1.5',
-      releaseNotes: '# Claude Code Haha v0.1.5',
-      progressPercent: 0,
-      downloadedBytes: 1536,
-      totalBytes: null,
-      error: null,
-      checkedAt: null,
-      shouldPrompt: true,
-      initialize: vi.fn().mockResolvedValue(undefined),
-      checkForUpdates: vi.fn().mockResolvedValue(null),
-      installUpdate: vi.fn().mockResolvedValue(undefined),
-      dismissPrompt: vi.fn(),
-    })
-
-    render(<Settings />)
-
-    expect(await screen.findByText('Downloading update... 1.5 KB downloaded')).toBeInTheDocument()
-    expect(screen.queryByText('Downloading update... 0%')).not.toBeInTheDocument()
-  })
-
-  it('saves a manual update proxy from the advanced update controls', async () => {
-    render(<Settings />)
-
-    fireEvent.click(screen.getByRole('button', { name: /Advanced update proxy/i }))
-    expect(screen.getByRole('radio', { name: /System proxy/i })).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByText('This only affects app update checks and downloads.')).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('radio', { name: /Manual proxy/i }))
-    const proxyInput = screen.getByLabelText('Proxy URL')
-    const saveButton = screen.getByRole('button', { name: 'Save' })
-
-    expect(screen.getByText('Enter a proxy URL.')).toBeInTheDocument()
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.change(proxyInput, { target: { value: 'socks5://127.0.0.1:7890' } })
-    expect(screen.getByText('Enter an HTTP or HTTPS proxy URL.')).toBeInTheDocument()
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.change(proxyInput, { target: { value: '  http://127.0.0.1:7890  ' } })
-    expect(screen.getByText('HTTP and HTTPS proxy URLs are supported, for example http://127.0.0.1:7890.')).toBeInTheDocument()
-
-    await act(async () => {
-      fireEvent.click(saveButton)
-    })
-
-    expect(useSettingsStore.getState().setUpdateProxy).toHaveBeenCalledWith({
-      mode: 'manual',
-      url: 'http://127.0.0.1:7890',
-    })
-  })
-
-  it('can switch update proxy settings back to system mode', async () => {
-    useSettingsStore.setState({
-      updateProxy: { mode: 'manual', url: 'http://127.0.0.1:7890' },
-    })
-    render(<Settings />)
-
-    fireEvent.click(screen.getByRole('button', { name: /Advanced update proxy/i }))
-    expect(screen.getByRole('radio', { name: /Manual proxy/i })).toHaveAttribute('aria-checked', 'true')
-
-    fireEvent.click(screen.getByRole('radio', { name: /System proxy/i }))
-    const saveButton = screen.getByRole('button', { name: 'Save' })
-
-    await act(async () => {
-      fireEvent.click(saveButton)
-    })
-
-    expect(useSettingsStore.getState().setUpdateProxy).toHaveBeenCalledWith({
-      mode: 'system',
-      url: 'http://127.0.0.1:7890',
-    })
+    expect(await screen.findByRole('heading', { name: 'System' })).toBeInTheDocument()
+    expect(useUIStore.getState().activeSettingsTab).toBe('system')
+    expect(screen.queryByRole('heading', { name: 'About' })).not.toBeInTheDocument()
   })
 })

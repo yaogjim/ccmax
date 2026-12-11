@@ -3,7 +3,6 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providersApi } from '../../api/providers'
 import { ApiError } from '../../api/client'
-import { getDesktopHost } from '../../lib/desktopHost'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { SavedProvider } from '../../types/provider'
@@ -28,7 +27,7 @@ const savedProviders: SavedProvider[] = ([
   models: { main: model, haiku: model, sonnet: model, opus: model },
 }))
 
-describe('ApiSmart sponsor provider', () => {
+describe('provider preset catalog', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -42,57 +41,31 @@ describe('ApiSmart sponsor provider', () => {
     vi.restoreAllMocks()
   })
 
-  it('puts AruHub first in the sponsor row with badges and its signup offer', async () => {
-    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
-      provider: { ...input, id: 'saved-aruhub', apiFormat: input.apiFormat ?? 'anthropic' },
-    }))
-    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+  it('offers the first-party providers and the local endpoints, and no retired gateway', async () => {
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-    const sponsor = dialog.getByRole('button', { name: 'AruHub' })
-    expect(sponsor.parentElement?.firstElementChild).toBe(sponsor)
-    expect(sponsor.parentElement).toBe(dialog.getByRole('button', { name: 'Atlas Cloud' }).parentElement)
-    expect(within(sponsor).getByText('New')).toBeInTheDocument()
-    expect(within(sponsor).getByLabelText('Sponsor')).toBeInTheDocument()
-    for (const name of ['Atlas Cloud', 'ApiSmart']) {
-      expect(within(dialog.getByRole('button', { name })).queryByLabelText('Sponsor')).not.toBeInTheDocument()
+
+    for (const name of ['DeepSeek', 'Zhipu GLM', 'Kimi', 'MiniMax', 'OpenCode Go', 'LM Studio', 'Ollama']) {
+      expect(dialog.getByRole('button', { name })).toBeInTheDocument()
     }
-    fireEvent.click(sponsor)
-    expect(dialog.getByDisplayValue('https://direct.aruhub.com:8443')).toBeInTheDocument()
-    expect(dialog.getAllByDisplayValue('claude-opus-5')).toHaveLength(2)
-    expect(dialog.getAllByDisplayValue('claude-sonnet-5')).toHaveLength(2)
-    const offer = dialog.getByRole('button', { name: /注册即送 1 美元全模型通用额度/ })
-    fireEvent.click(offer)
-    expect(open).toHaveBeenCalledWith('https://aruhub.com/sign-up?aff=Z54g')
-    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
-    expect(open).toHaveBeenCalledTimes(2)
-    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-aruhub-key' } })
-    expect(dialog.getByText(/注册即送 1 美元全模型通用额度/)).toBeInTheDocument()
-    fireEvent.change(dialog.getByDisplayValue('https://direct.aruhub.com:8443'), { target: { value: 'https://other.invalid' } })
-    expect(dialog.queryByText(/注册即送 1 美元全模型通用额度/)).not.toBeInTheDocument()
-    fireEvent.change(dialog.getByDisplayValue('https://other.invalid'), { target: { value: 'https://direct.aruhub.com:8443' } })
-    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
-    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      presetId: 'aruhub',
-      baseUrl: 'https://direct.aruhub.com:8443',
-      apiFormat: 'anthropic',
-      authStrategy: 'api_key',
-      apiKey: 'fake-aruhub-key',
-      models: { main: 'claude-opus-5', haiku: 'claude-sonnet-5', sonnet: 'claude-sonnet-5', opus: 'claude-opus-5' },
-    })))
+    // Retired gateways keep resolving for providers already saved against them,
+    // but they are not something a user can pick any more.
+    for (const name of ['AruHub', 'Atlas Cloud', 'ApiSmart', '玄枢API', 'FennoAI', '七牛云 AI']) {
+      expect(dialog.queryByRole('button', { name })).not.toBeInTheDocument()
+    }
   })
 
   it('lets a preset switch protocol while the preset endpoint stays put', async () => {
     const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
-      provider: { ...input, id: 'saved-aruhub', apiFormat: input.apiFormat ?? 'anthropic' },
+      provider: { ...input, id: 'saved-deepseek', apiFormat: input.apiFormat ?? 'anthropic' },
     }))
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-    fireEvent.click(dialog.getByRole('button', { name: 'AruHub' }))
+    fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
 
-    // AruHub is an Anthropic-endpoint preset that also serves OpenAI, so the
+    // DeepSeek is an Anthropic-endpoint preset that also serves OpenAI, so the
     // protocol starts on the preset's own value and is the user's to change.
     const formatTrigger = dialog.getByRole('button', { name: /Anthropic Messages \(native\)/ })
     expect(dialog.queryByText(/point the base URL at an endpoint that serves it/)).not.toBeInTheDocument()
@@ -102,79 +75,31 @@ describe('ApiSmart sponsor provider', () => {
 
     expect(dialog.getByText(/point the base URL at an endpoint that serves it/)).toBeInTheDocument()
     // The address is the user's to replace, so switching must not rewrite it.
-    expect(dialog.getByDisplayValue('https://direct.aruhub.com:8443')).toBeInTheDocument()
+    expect(dialog.getByDisplayValue('https://api.deepseek.com/anthropic')).toBeInTheDocument()
 
-    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-aruhub-key' } })
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-deepseek-key' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
     await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      presetId: 'aruhub',
-      baseUrl: 'https://direct.aruhub.com:8443',
+      presetId: 'deepseek',
+      baseUrl: 'https://api.deepseek.com/anthropic',
       apiFormat: 'openai_chat',
-      apiKey: 'fake-aruhub-key',
+      apiKey: 'fake-deepseek-key',
     })))
-  })
-
-  it('does not warn about the endpoint while a preset keeps its own protocol', async () => {
-    render(<ProviderSettings />)
-    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
-    const dialog = within(screen.getByRole('dialog'))
-    fireEvent.click(dialog.getByRole('button', { name: 'ApiSmart' }))
-
-    expect(dialog.getByRole('button', { name: /OpenAI Chat Completions \(proxy\)/ })).toBeInTheDocument()
-    expect(dialog.queryByText(/point the base URL at an endpoint that serves it/)).not.toBeInTheDocument()
-  })
-
-  it('prefills the sponsor connection, opens its landing page, and saves the selected models', async () => {
-    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
-    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
-      provider: { ...input, id: 'saved-apismart', apiFormat: input.apiFormat ?? 'anthropic' },
-    }))
-    render(<ProviderSettings />)
-    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
-    const dialog = within(screen.getByRole('dialog'))
-    const sponsor = dialog.getByRole('button', { name: 'ApiSmart' })
-    expect(sponsor.parentElement).toBe(dialog.getByRole('button', { name: 'Atlas Cloud' }).parentElement)
-    fireEvent.click(sponsor)
-    expect(dialog.getByDisplayValue('https://gw.apismart.ai/v1')).toBeInTheDocument()
-    expect(dialog.getAllByDisplayValue('deepseek-v4-pro-0813')).toHaveLength(3)
-    expect(dialog.getByDisplayValue('deepseek-v4-flash-0731-tem')).toBeInTheDocument()
-    expect(dialog.getByRole('switch', { name: 'Enable image generation' })).toBeChecked()
-    expect(dialog.getByDisplayValue('doubao-seedream-5-0')).toBeInTheDocument()
-    fireEvent.change(dialog.getByRole('textbox', { name: 'Reply output budget' }), { target: { value: '48000' } })
-
-    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
-    expect(open).toHaveBeenCalledWith('https://www.apismart.ai')
-    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-apismart-key' } })
-    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
-    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      presetId: 'apismart',
-      name: 'ApiSmart',
-      baseUrl: 'https://gw.apismart.ai/v1',
-      apiFormat: 'openai_chat',
-      authStrategy: 'api_key',
-      apiKey: 'fake-apismart-key',
-      imageGeneration: { model: 'doubao-seedream-5-0' },
-      requestCompatibility: { maxOutputTokens: 48000 },
-      models: {
-        main: 'deepseek-v4-pro-0813',
-        haiku: 'deepseek-v4-flash-0731-tem',
-        sonnet: 'deepseek-v4-pro-0813',
-        opus: 'deepseek-v4-pro-0813',
-      },
-    })))
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
   it('resets image credentials and defaults when switching presets', async () => {
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-    fireEvent.click(dialog.getByRole('button', { name: 'ApiSmart' }))
+    fireEvent.click(dialog.getByRole('switch', { name: 'Enable image generation' }))
+    fireEvent.change(dialog.getByRole('textbox', { name: /Image model/ }), { target: { value: 'fake-image-model' } })
     fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[1]!, { target: { value: 'fake-image-only-key' } })
-    fireEvent.click(dialog.getByRole('button', { name: 'Atlas Cloud' }))
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Zhipu GLM' }))
     expect(dialog.getByRole('switch', { name: 'Enable image generation' })).not.toBeChecked()
-    fireEvent.click(dialog.getByRole('button', { name: 'ApiSmart' }))
-    expect(dialog.getByDisplayValue('doubao-seedream-5-0')).toBeInTheDocument()
+
+    fireEvent.click(dialog.getByRole('switch', { name: 'Enable image generation' }))
+    expect(dialog.getByRole('textbox', { name: /Image model/ })).toHaveValue('')
     expect(dialog.getAllByPlaceholderText('sk-...')[1]).toHaveValue('')
   })
 
@@ -236,7 +161,7 @@ describe('retired sponsor providers', () => {
     for (const provider of savedProviders) {
       expect(dialog.queryByRole('button', { name: provider.name })).not.toBeInTheDocument()
     }
-    expect(dialog.getByRole('button', { name: 'Atlas Cloud' })).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'DeepSeek' })).toBeInTheDocument()
     expect(dialog.getByRole('button', { name: 'Custom API' })).toBeInTheDocument()
   })
 
@@ -401,7 +326,6 @@ describe('OpenCode Go provider', () => {
   })
 
   it('puts key and model selection before optional settings and reveals compact option help on focus', async () => {
-    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
@@ -418,8 +342,9 @@ describe('OpenCode Go provider', () => {
     expect(fetch).toBeDisabled()
     fireEvent.change(key, { target: { value: 'fake-opencode-key' } })
     expect(fetch).toBeEnabled()
-    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
-    expect(open).toHaveBeenCalledWith('https://opencode.ai/go?ref=3RK0WVVCGD')
+    // The preset ships no referral link, so there is no "Get API Key" affordance:
+    // the key is obtained from the gateway's own site, not a tracked signup page.
+    expect(dialog.queryByRole('button', { name: /Get API Key/ })).not.toBeInTheDocument()
     expect(screen.queryByText(/CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1/)).not.toBeInTheDocument()
     fireEvent.focus(dialog.getByRole('button', { name: 'Disable experimental beta headers' }))
     expect(await screen.findByRole('tooltip')).toHaveTextContent('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1')
@@ -527,6 +452,42 @@ describe('OpenCode Go provider', () => {
       presetId: 'opencode-go',
       modelId: 'glm-5.3',
     })))
+  })
+
+  it('tests one fetched model on its own row without making it the configured model', async () => {
+    vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({
+      ok: true,
+      endpoint: 'https://opencode.ai/zen/go/v1/models',
+      models: [
+        { id: 'glm-5.3', ownedBy: 'opencode' },
+        { id: 'minimax-m3', ownedBy: 'opencode' },
+      ],
+    })
+    const testConfig = vi.spyOn(useProviderStore.getState(), 'testConfig').mockResolvedValue({
+      connectivity: { success: true, latencyMs: 1 },
+    })
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'OpenCode Go' }))
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-opencode-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: /Fetch models/ }))
+
+    const main = await dialog.findByRole('combobox', { name: /Main Model/ })
+    fireEvent.focus(main)
+    // A fetched list is exactly where unverified ids sit, so a row has to be
+    // probeable without being written into a model slot first.
+    fireEvent.click(await dialog.findByRole('button', { name: 'Test minimax-m3' }))
+
+    await waitFor(() => expect(testConfig).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'opencode-go',
+      modelId: 'minimax-m3',
+    })))
+    // The verdict names its subject: a bare "connected" reads the same whichever
+    // row the user clicked.
+    expect(await dialog.findByTestId('provider-test-model')).toHaveTextContent('minimax-m3')
+    // Probing is read-only with respect to the form.
+    expect(main).toHaveValue('glm-5.3')
   })
 
 })

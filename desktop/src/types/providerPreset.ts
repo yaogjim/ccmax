@@ -26,8 +26,10 @@ export type ProviderPreset = {
   defaultImageGeneration?: { model: string }
   needsApiKey: boolean
   websiteUrl: string
+  /** Retired affiliate fields: no preset ships either one and no UI reads them. */
   apiKeyUrl?: string
-  promoText?: string
+  /** Setup guidance for a local endpoint (LM Studio / Ollama). Plain text, never a link. */
+  setupHint?: string
   featured?: boolean
   isNew?: boolean
   /** Retired preset: hidden from the "add provider" choices, still resolves saved providers. */

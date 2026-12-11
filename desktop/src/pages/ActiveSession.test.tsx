@@ -134,6 +134,7 @@ import { useTabStore } from '../stores/tabStore'
 import { useTeamStore } from '../stores/teamStore'
 import { useActivityPanelStore } from '../stores/activityPanelStore'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
+import { resetSettingsNavigationStore } from '../stores/settingsNavigationTestUtils'
 import {
   WORKSPACE_BOTTOM_DEFAULT_HEIGHT,
   WORKSPACE_BOTTOM_MAX_HEIGHT,
@@ -195,7 +196,33 @@ describe('ActiveSession trajectory view', () => {
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'main', timestamp: 1 }] } } })
   }
 
+  it('hides the trajectory switch until 调用轨迹 is turned on in System', () => {
+    // Off by default: a fresh install has no trace surface in the session at all.
+    resetSettingsNavigationStore({ hydrated: true })
+    const id = 'trajectory-disabled'
+    seedSession(id)
+
+    render(<ActiveSession sessionId={id} />)
+
+    expect(screen.queryByRole('tab', { name: 'Trajectory' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-trajectory-panel')).not.toBeInTheDocument()
+    expect(screen.getByTestId('message-list').parentElement).not.toHaveClass('hidden')
+  })
+
+  it('ignores a stored trajectory mode while the switch is off', () => {
+    resetSettingsNavigationStore({ hydrated: true })
+    const id = 'trajectory-mode-without-switch'
+    seedSession(id)
+    useTrajectoryViewStore.setState({ modes: { [id]: 'trajectory' }, opened: { [id]: true }, nav: null })
+
+    render(<ActiveSession sessionId={id} />)
+
+    expect(screen.queryByTestId('trajectory-view')).not.toBeInTheDocument()
+    expect(screen.getByTestId('message-list').parentElement).not.toHaveClass('hidden')
+  })
+
   it('swaps the chat body for the trajectory while keeping the chat and composer mounted', async () => {
+    resetSettingsNavigationStore({ preferences: { trace: true }, hydrated: true })
     const id = 'trajectory-session'
     seedSession(id)
     render(<ActiveSession sessionId={id} />)
@@ -220,6 +247,7 @@ describe('ActiveSession trajectory view', () => {
   })
 
   it('opens the trajectory when a chat tool card asks to reveal a row there', async () => {
+    resetSettingsNavigationStore({ preferences: { trace: true }, hydrated: true })
     const id = 'reveal-session'
     seedSession(id)
     render(<ActiveSession sessionId={id} />)
@@ -230,6 +258,7 @@ describe('ActiveSession trajectory view', () => {
 
   it('offers no trajectory switch on mobile', () => {
     viewportMocks.isMobile = true
+    resetSettingsNavigationStore({ preferences: { trace: true }, hydrated: true })
     const id = 'mobile-trajectory'
     seedSession(id)
     useTrajectoryViewStore.setState({ modes: { [id]: 'trajectory' }, opened: { [id]: true }, nav: null })

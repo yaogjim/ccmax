@@ -425,7 +425,10 @@ describe('AppShell boot flow', () => {
     expect(mocks.openTab).toHaveBeenCalledWith('__settings__', 'Settings', 'settings')
   })
 
-  it('keeps native About navigation when the About menu is enabled', async () => {
+  it('sends native About navigation to System even when a stored preference enables it', async () => {
+    // 关于 is closed for good. An install carrying `about: true` from an older
+    // build must still not reach the pane: the native menu item resolves to the
+    // nearest pane that exists rather than opening a closed one.
     mocks.getDesktopUiPreferences.mockResolvedValueOnce({
       exists: true,
       preferences: {
@@ -471,7 +474,8 @@ describe('AppShell boot flow', () => {
       navigate?.('about')
     })
 
-    expect(useUIStore.getState().pendingSettingsTab).toBe('about')
+    expect(useUIStore.getState().pendingSettingsTab).toBe('system')
+    expect(useSettingsNavigationStore.getState().isSettingsTabVisible('about')).toBe(false)
   })
 
   it('falls back a restored hidden Settings tab to System after preferences load', async () => {

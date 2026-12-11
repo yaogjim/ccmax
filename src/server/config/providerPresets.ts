@@ -53,8 +53,14 @@ export const ProviderPresetSchema = z.object({
   defaultImageGeneration: z.object({ model: z.string().min(1) }).optional(),
   needsApiKey: z.boolean(),
   websiteUrl: z.string(),
+  /**
+   * Retired affiliate fields. No preset ships either one and no UI reads them;
+   * they stay in the schema so a stale preset file still parses, and
+   * `provider-presets.test.ts` asserts every served preset omits them. Do not
+   * reintroduce copy or links here — setup guidance belongs in `setupHint`.
+   */
   apiKeyUrl: z.string().optional(),
-  promoText: z.string().optional(),
+  setupHint: z.string().optional(),
   featured: z.boolean().optional(),
   isNew: z.boolean().optional(),
   // Retired sponsor/provider: filtered out of the "add provider" choices, but the entry

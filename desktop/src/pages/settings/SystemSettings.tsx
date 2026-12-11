@@ -5,23 +5,40 @@ import { Switch } from '@/components/ui/Switch'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import {
   OPTIONAL_SETTINGS_TABS,
+  isLockedSettingsTab,
   parseSkillMarketUrl,
   type OptionalSettingsTab,
   useSettingsNavigationStore,
 } from '../../stores/settingsNavigationStore'
 
-const MENU_LABELS: Record<Exclude<OptionalSettingsTab, 'trace'>, TranslationKey> = {
+/** Optional menus that are still real Settings panes, in rail order. */
+const MENU_TABS = OPTIONAL_SETTINGS_TABS.filter(
+  (tab): tab is Exclude<OptionalSettingsTab, 'trace' | 'about'> =>
+    tab !== 'trace' && !isLockedSettingsTab(tab),
+)
+
+const MENU_LABELS: Record<Exclude<OptionalSettingsTab, 'trace' | 'about'>, TranslationKey> = {
   h5Access: 'settings.tab.h5Access',
   terminal: 'settings.tab.terminal',
   adapters: 'settings.tab.adapters',
   pets: 'settings.tab.pets',
   diagnostics: 'settings.tab.diagnostics',
-  about: 'settings.tab.about',
 }
 
-const VISIBLE_OPTIONAL_SETTINGS_TABS = OPTIONAL_SETTINGS_TABS.filter(
-  (tab): tab is Exclude<OptionalSettingsTab, 'trace'> => tab !== 'trace',
-)
+/**
+ * The switch rows that are not panes: 调用轨迹 gates the session's
+ * 对话 / 轨迹 switch, and 关于 is shown disabled because the pane is closed for
+ * good. Both stay listed so the choice is legible instead of invisible.
+ */
+const TRAJECTORY_SWITCH = {
+  label: 'settings.system.trajectoryLabel',
+  description: 'settings.system.trajectoryToggleDescription',
+} as const satisfies Record<string, TranslationKey>
+
+const LOCKED_SWITCH = {
+  label: 'settings.tab.about',
+  description: 'settings.system.aboutLockedDescription',
+} as const satisfies Record<string, TranslationKey>
 
 export function SystemSettings() {
   const t = useTranslation()
@@ -59,7 +76,7 @@ export function SystemSettings() {
         description={t('settings.system.menusDescription')}
       >
         <div className="divide-y divide-[var(--color-border-separator)] rounded-[var(--radius-xl)] border border-[var(--color-border)]">
-          {VISIBLE_OPTIONAL_SETTINGS_TABS.map((tab) => (
+          {MENU_TABS.map((tab) => (
             <div key={tab} className="px-4 py-3">
               <Switch
                 label={t(MENU_LABELS[tab])}
@@ -71,6 +88,27 @@ export function SystemSettings() {
               />
             </div>
           ))}
+          <div className="px-4 py-3">
+            <Switch
+              label={t(TRAJECTORY_SWITCH.label)}
+              description={t(TRAJECTORY_SWITCH.description)}
+              checked={preferences.trace}
+              onChange={(checked) => {
+                void setTabVisible('trace', checked)
+              }}
+            />
+          </div>
+          <div className="px-4 py-3">
+            {/* Locked off: the pane is closed, so the switch is a label for the
+                removal rather than a control. No onChange path exists. */}
+            <Switch
+              label={t(LOCKED_SWITCH.label)}
+              description={t(LOCKED_SWITCH.description)}
+              checked={false}
+              disabled
+              onChange={() => {}}
+            />
+          </div>
         </div>
       </SettingsSection>
       <SettingsSection

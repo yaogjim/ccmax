@@ -26,7 +26,6 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://platform.deepseek.com",
-    "apiKeyUrl": "https://platform.deepseek.com/api_keys",
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -61,8 +60,6 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://open.bigmodel.cn",
-    "apiKeyUrl": "https://www.bigmodel.cn/invite?icode=d41B2qi8Z5xNwTGLNPPF3OZLO2QH3C0EBTSr%2BArzMw4%3D",
-    "promoText": "智谱 GLM 为 ccmax 用户准备了专属邀请福利，使用此链接注册后可领取新用户权益。",
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -91,7 +88,6 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.kimi.com/code",
-    "apiKeyUrl": "https://www.kimi.com/code/console",
     "authStrategy": "api_key",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -127,7 +123,6 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://platform.minimaxi.com",
-    "apiKeyUrl": "https://platform.minimaxi.com/subscribe/token-plan?code=1TG2Cseab2&source=link",
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -276,10 +271,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://aruhub.com",
-    "apiKeyUrl": "https://aruhub.com/sign-up?aff=Z54g",
-    "promoText": "AruHub 为 cc-haha 用户提供专属福利：通过「获取 API Key」链接注册即送 1 美元全模型通用额度，不限模型。支持 GPT、Claude，按量付费，适合持续 AI Coding。",
-    "featured": true,
-    "isNew": true,
+    "deprecated": true,
     "authStrategy": "api_key",
     "defaultEnv": {}
   },
@@ -296,8 +288,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.atlascloud.ai",
-    "apiKeyUrl": "https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=cc-haha",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "api_key",
     "modelContextWindows": {
       "deepseek-ai/deepseek-v4-pro": 1000000
@@ -317,8 +308,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.apismart.ai",
-    "apiKeyUrl": "https://www.apismart.ai",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "api_key",
     "modelContextWindows": {
       "deepseek-v4-pro-0813": 1000000,
@@ -338,8 +328,6 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://opencode.ai",
-    "apiKeyUrl": "https://opencode.ai/go?ref=3RK0WVVCGD",
-    "promoText": "订阅后填入 API Key，即可获取并选择模型。",
     "authStrategy": "api_key",
     "defaultEnv": {},
     "modelApiFormats": [
@@ -415,7 +403,7 @@
     },
     "needsApiKey": false,
     "websiteUrl": "https://lmstudio.ai/docs/integrations/claude-code",
-    "promoText": "LM Studio 使用 Anthropic 兼容协议，Base URL 填 http://localhost:1234，不要追加 /v1。Claude Code 的提示词、工具和 Skill 会占用较多上下文，请在本地模型设置里把 Context Window 调大，建议至少 200K。",
+    "setupHint": "LM Studio 使用 Anthropic 兼容协议，Base URL 填 http://localhost:1234，不要追加 /v1。Claude Code 的提示词、工具和 Skill 会占用较多上下文，请在本地模型设置里把 Context Window 调大，建议至少 200K。",
     "authStrategy": "auth_token_empty_api_key",
     "defaultEnv": {
       "ANTHROPIC_AUTH_TOKEN": "lmstudio"
@@ -434,7 +422,7 @@
     },
     "needsApiKey": false,
     "websiteUrl": "https://docs.ollama.com/integrations/claude-code",
-    "promoText": "Ollama 使用 Anthropic 兼容协议，Base URL 填 http://localhost:11434，不要追加 /v1。Claude Code 的提示词、工具和 Skill 会占用较多上下文，请在本地模型设置里把 Context Window 调大，建议至少 200K。",
+    "setupHint": "Ollama 使用 Anthropic 兼容协议，Base URL 填 http://localhost:11434，不要追加 /v1。Claude Code 的提示词、工具和 Skill 会占用较多上下文，请在本地模型设置里把 Context Window 调大，建议至少 200K。",
     "authStrategy": "auth_token_empty_api_key",
     "defaultEnv": {
       "ANTHROPIC_AUTH_TOKEN": "ollama"

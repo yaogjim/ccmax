@@ -44,22 +44,29 @@ function makeRequest(
 }
 
 describe('provider presets API', () => {
-  test('exposes AruHub first among sponsors with signup copy and the new badge', async () => {
+  // AruHub's entry stays in the bundle because providers saved against it must
+  // keep resolving their preset, but it is no longer offered when adding one and
+  // carries no referral link or promo copy.
+  test('keeps the retired AruHub preset resolvable without its signup offer', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
     const response = await handleProvidersApi(req, url, segments)
     const { presets } = await response.json()
-    const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
-    expect(sponsors[0]).toMatchObject({
+    const aruhub = presets.find((preset: { id: string }) => preset.id === 'aruhub')
+    expect(aruhub).toMatchObject({
       id: 'aruhub',
       baseUrl: 'https://direct.aruhub.com:8443',
       apiFormat: 'anthropic',
       authStrategy: 'api_key',
-      apiKeyUrl: 'https://aruhub.com/sign-up?aff=Z54g',
-      isNew: true,
       needsApiKey: true,
       defaultModels: { main: 'claude-opus-5', haiku: 'claude-sonnet-5', sonnet: 'claude-sonnet-5', opus: 'claude-opus-5' },
+      deprecated: true,
     })
-    expect(sponsors[0].promoText).toContain('注册即送 1 美元全模型通用额度')
+    // The edit form renders these straight from the resolved preset, so a
+    // retired gateway that kept them would keep advertising itself.
+    expect(aruhub.apiKeyUrl).toBeUndefined()
+    expect(aruhub.setupHint).toBeUndefined()
+    expect(aruhub.featured).toBeUndefined()
+    expect(aruhub.isNew).toBeUndefined()
     const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'aruhub')!
     expect(buildProviderManagedEnv({
       id: 'aruhub-test', presetId: preset.id, name: preset.name,
@@ -77,7 +84,7 @@ describe('provider presets API', () => {
 
   // ApiSmart /v1/models and live calls verified these exact IDs on 2026-09-09.
   // The unsuffixed names in its docs return 503 provider_not_available.
-  test('exposes ApiSmart with its live-verified Chat Completions defaults and sponsor link', async () => {
+  test('keeps ApiSmart resolvable with its live-verified Chat Completions defaults', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
     const response = await handleProvidersApi(req, url, segments)
     const { presets } = await response.json()
@@ -94,10 +101,11 @@ describe('provider presets API', () => {
         sonnet: 'deepseek-v4-pro-0813',
         opus: 'deepseek-v4-pro-0813',
       },
-      apiKeyUrl: 'https://www.apismart.ai',
       websiteUrl: 'https://www.apismart.ai',
-      featured: true,
+      deprecated: true,
     })
+    expect(presets.find((preset: { id: string }) => preset.id === 'apismart').apiKeyUrl).toBeUndefined()
+    expect(presets.find((preset: { id: string }) => preset.id === 'apismart').featured).toBeUndefined()
   })
 
   test('GET /api/providers/presets returns the configured presets', async () => {
@@ -108,31 +116,26 @@ describe('provider presets API', () => {
     expect(await response.json()).toEqual({ presets: PROVIDER_PRESETS })
   })
 
-  test('GET /api/providers/presets exposes ccmax promo copy while preserving referral urls', async () => {
+  // Every preset ships to the client, so anything promotional in this file is
+  // shipped promotion. The only copy left is local-endpoint setup guidance.
+  test('GET /api/providers/presets carries no referral link or sponsor slot', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
     const response = await handleProvidersApi(req, url, segments)
     expect(response.status).toBe(200)
 
     const body = await response.json() as {
-      presets: Array<{ id: string; promoText?: string; apiKeyUrl?: string }>
+      presets: Array<{ id: string; setupHint?: string; apiKeyUrl?: string; featured?: boolean }>
     }
-    const byId = new Map(body.presets.map((preset) => [preset.id, preset]))
 
-    const expected = [
-      {
-        id: 'zhipuglm',
-        promoText: '智谱 GLM 为 ccmax 用户准备了专属邀请福利，使用此链接注册后可领取新用户权益。',
-        apiKeyUrl: 'https://www.bigmodel.cn/invite?icode=d41B2qi8Z5xNwTGLNPPF3OZLO2QH3C0EBTSr%2BArzMw4%3D',
-      },
-    ] as const
-
-    for (const item of expected) {
-      const preset = byId.get(item.id)
-      expect(preset?.promoText).toBe(item.promoText)
-      expect(preset?.promoText).toContain('ccmax')
-      expect(preset?.promoText).not.toContain('cc-haha')
-      expect(preset?.apiKeyUrl).toBe(item.apiKeyUrl)
+    for (const preset of body.presets) {
+      expect(preset.apiKeyUrl, preset.id).toBeUndefined()
+      expect(preset.featured, preset.id).toBeUndefined()
+      // Setup guidance never names a signup link or a discount.
+      expect(preset.setupHint ?? '', preset.id).not.toMatch(/https?:\/\/(?!localhost)/)
+      expect(preset.setupHint ?? '', preset.id).not.toMatch(/注册|邀请|返利|折扣|赠/)
     }
+    expect(body.presets.filter((preset) => preset.setupHint).map((preset) => preset.id))
+      .toEqual(['lmstudio', 'ollama'])
   })
 
   test('configured presets include built-in official and custom entries', () => {
@@ -267,22 +270,22 @@ describe('provider presets API', () => {
     const custom = PROVIDER_PRESETS.find((preset) => preset.id === 'custom')
 
     expect(lmstudio?.needsApiKey).toBe(false)
-    expect(lmstudio?.promoText).toContain('http://localhost:1234')
-    expect(lmstudio?.promoText).toContain('200K')
+    expect(lmstudio?.setupHint).toContain('http://localhost:1234')
+    expect(lmstudio?.setupHint).toContain('200K')
     expect(lmstudio?.defaultEnv).toEqual({
       ANTHROPIC_AUTH_TOKEN: 'lmstudio',
     })
     expect(ollama?.needsApiKey).toBe(false)
-    expect(ollama?.promoText).toContain('http://localhost:11434')
-    expect(ollama?.promoText).toContain('200K')
+    expect(ollama?.setupHint).toContain('http://localhost:11434')
+    expect(ollama?.setupHint).toContain('200K')
     expect(ollama?.defaultEnv).toEqual({
       ANTHROPIC_AUTH_TOKEN: 'ollama',
     })
-    expect(deepseek?.apiKeyUrl).toBe('https://platform.deepseek.com/api_keys')
+    expect(deepseek?.apiKeyUrl).toBeUndefined()
     expect(deepseek?.modelContextWindows?.['deepseek-v4-pro']).toBe(1000000)
     expect(deepseek?.modelContextWindows?.['deepseek-v4-flash']).toBe(1000000)
-    expect(zhipu?.apiKeyUrl).toBe('https://www.bigmodel.cn/invite?icode=d41B2qi8Z5xNwTGLNPPF3OZLO2QH3C0EBTSr%2BArzMw4%3D')
-    expect(zhipu?.promoText).toContain('ccmax')
+    expect(zhipu?.apiKeyUrl).toBeUndefined()
+    expect(zhipu?.setupHint).toBeUndefined()
     expect(zhipu?.defaultEnv?.CC_HAHA_SEND_DISABLED_THINKING).toBeUndefined()
     expect(zhipu?.modelContextWindows?.['glm-5.3']).toBe(1000000)
     expect(zhipu?.modelContextWindows?.['glm-5.3-flash']).toBe(1000000)
@@ -290,14 +293,14 @@ describe('provider presets API', () => {
     expect(zhipu?.modelContextWindows?.['glm-5.1']).toBe(200000)
     expect(zhipu?.modelContextWindows?.['glm-4.7']).toBe(200000)
     expect(zhipu?.modelContextWindows?.['glm-4.5-air']).toBe(128000)
-    expect(kimi?.apiKeyUrl).toBe('https://www.kimi.com/code/console')
+    expect(kimi?.apiKeyUrl).toBeUndefined()
     expect(kimi?.modelContextWindows?.k3).toBe(262144)
     expect(kimi?.modelContextWindows?.['kimi-for-coding']).toBe(262144)
     expect(kimi?.modelContextWindows?.['kimi-for-coding-highspeed']).toBe(262144)
-    expect(minimax?.apiKeyUrl).toBe('https://platform.minimaxi.com/subscribe/token-plan?code=1TG2Cseab2&source=link')
+    expect(minimax?.apiKeyUrl).toBeUndefined()
     // Retired: no referral link, no promo copy, no featured slot.
     expect(shengsuanyun?.apiKeyUrl).toBeUndefined()
-    expect(shengsuanyun?.promoText).toBeUndefined()
+    expect(shengsuanyun?.setupHint).toBeUndefined()
     expect(shengsuanyun?.featured).toBeUndefined()
     expect(shengsuanyun?.defaultEnv).toEqual({
       API_TIMEOUT_MS: '3000000',
@@ -305,28 +308,26 @@ describe('provider presets API', () => {
     })
     expect(shengsuanyun?.modelContextWindows?.['anthropic/claude-opus-4.7']).toBe(1000000)
     expect(xuanshuapi?.apiKeyUrl).toBeUndefined()
-    expect(xuanshuapi?.promoText).toBeUndefined()
+    expect(xuanshuapi?.setupHint).toBeUndefined()
     expect(xuanshuapi?.featured).toBeUndefined()
     expect(xuanshuapi?.defaultEnv).toEqual({
       CLAUDE_CODE_SUBAGENT_MODEL: 'claude-sonnet-5',
     })
     expect(xuanshuapi?.modelContextWindows?.['claude-sonnet-5']).toBe(1000000)
     expect(fennoai?.apiKeyUrl).toBeUndefined()
-    expect(fennoai?.promoText).toBeUndefined()
+    expect(fennoai?.setupHint).toBeUndefined()
     expect(fennoai?.featured).toBeUndefined()
     expect(fennoai?.modelContextWindows?.['claude-sonnet-5']).toBe(1000000)
     expect(fennoai?.modelContextWindows?.['claude-haiku-4-5']).toBe(200000)
     expect(qiniuai?.apiKeyUrl).toBeUndefined()
-    expect(qiniuai?.promoText).toBeUndefined()
+    expect(qiniuai?.setupHint).toBeUndefined()
     expect(qiniuai?.featured).toBeUndefined()
     expect(qiniuai?.modelContextWindows?.['deepseek/deepseek-v4-flash']).toBe(1000000)
     expect(qiniuai?.modelContextWindows?.['z-ai/glm-5.2']).toBe(1000000)
     expect(qiniuai?.modelContextWindows?.['moonshotai/kimi-k3']).toBe(262144)
-    expect(atlascloud?.apiKeyUrl).toBe(
-      'https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=cc-haha',
-    )
-    expect(atlascloud?.featured).toBe(true)
-    expect(custom?.promoText).toBeUndefined()
+    expect(atlascloud?.apiKeyUrl).toBeUndefined()
+    expect(atlascloud?.featured).toBeUndefined()
+    expect(custom?.setupHint).toBeUndefined()
     expect(custom?.authStrategy).toBe('auth_token')
     expect(custom?.defaultEnv).toBeUndefined()
   })
@@ -365,12 +366,12 @@ describe('provider presets API', () => {
   })
 
   test('retired presets keep the runtime config saved providers resolve from them', () => {
-    for (const id of ['shengsuanyun', 'jiekouai', 'xuanshuapi', 'fennoai', 'qiniuai']) {
+    for (const id of ['shengsuanyun', 'jiekouai', 'xuanshuapi', 'fennoai', 'qiniuai', 'aruhub', 'atlascloud', 'apismart']) {
       const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === id)
 
-      expect(preset?.deprecated).toBe(true)
+      expect(preset?.deprecated, id).toBe(true)
       // Records saved before these fields existed fall back to the preset for them.
-      expect(preset?.authStrategy).toBeDefined()
+      expect(preset?.authStrategy, id).toBeDefined()
     }
 
     for (const id of ['shengsuanyun', 'jiekouai']) {
@@ -396,14 +397,27 @@ describe('provider presets API', () => {
   test('retired presets stop promoting themselves', () => {
     const retired = PROVIDER_PRESETS.filter((preset) => preset.deprecated)
     expect(retired.length).toBeGreaterThan(0)
+    // The sponsor gateways that used to head the picker are retired too, so the
+    // add-provider list is the first-party providers plus the local endpoints.
+    expect(retired.map((preset) => preset.id)).toEqual(expect.arrayContaining([
+      'aruhub', 'atlascloud', 'apismart',
+    ]))
 
     for (const preset of retired) {
-      // The edit form renders apiKeyUrl/promoText from the resolved preset with no mode
+      // The edit form renders apiKeyUrl/setupHint from the resolved preset with no mode
       // guard, so a retired preset must not keep advertising itself to existing users.
-      expect(preset.apiKeyUrl).toBeUndefined()
-      expect(preset.promoText).toBeUndefined()
-      expect(preset.featured).toBeUndefined()
+      expect(preset.apiKeyUrl, preset.id).toBeUndefined()
+      expect(preset.setupHint, preset.id).toBeUndefined()
+      expect(preset.featured, preset.id).toBeUndefined()
     }
+  })
+
+  test('selectable presets are the first-party providers plus the local endpoints', () => {
+    const selectable = PROVIDER_PRESETS.filter((preset) => !preset.deprecated).map((preset) => preset.id)
+
+    expect(selectable).toEqual([
+      'official', 'deepseek', 'zhipuglm', 'kimi', 'minimax', 'opencode-go', 'lmstudio', 'ollama', 'custom',
+    ])
   })
 
   test('removed TeamoRouter preset is absent from the server catalog', () => {
@@ -429,9 +443,11 @@ describe('provider presets API', () => {
   describe('OpenCode Go preset', () => {
     const opencodeGo = PROVIDER_PRESETS.find((preset) => preset.id === 'opencode-go')!
 
-    test('links API key signup to the referral page with concise setup guidance', () => {
-      expect(opencodeGo.apiKeyUrl).toBe('https://opencode.ai/go?ref=3RK0WVVCGD')
-      expect(opencodeGo.promoText).toBe('订阅后填入 API Key，即可获取并选择模型。')
+    test('ships without a referral link or promo copy', () => {
+      expect(opencodeGo.apiKeyUrl).toBeUndefined()
+      expect(opencodeGo.setupHint).toBeUndefined()
+      // The gateway's own site stays: it is where a key is obtained, not an offer.
+      expect(opencodeGo.websiteUrl).toBe('https://opencode.ai')
     })
 
     test('is selectable and declares an OpenAI format so requests reach the proxy', () => {

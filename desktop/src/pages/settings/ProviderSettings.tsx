@@ -4,7 +4,6 @@ import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, v
 import { CSS } from '@dnd-kit/utilities'
 import {
   ArrowLeftRight,
-  ArrowUpRight,
   ChevronDown,
   ChevronUp,
   CircleAlert,
@@ -26,10 +25,8 @@ import {
   Plus,
   Route,
   Shrink,
-  Star,
   Wrench,
 } from 'lucide-react'
-import aruhubLogo from '../../../../docs/images/sponsors/aruhub-logo.png'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -63,7 +60,6 @@ import { ProviderImageGenerationFields, type ImageGenerationFormValue } from '..
 import { BUILT_IN_PROVIDER_IDS, CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../../constants/openaiOfficialProvider'
 import { GROK_OFFICIAL_PROVIDER_ID } from '../../constants/grokOfficialProvider'
 import { ApiError, getBaseUrl } from '../../api/client'
-import { getDesktopHost } from '../../lib/desktopHost'
 import { API_KEY_JSON_PLACEHOLDER, maskSettingsJsonSecrets, restoreSettingsJsonSecrets, stripProviderSettingsJsonEnv } from '../../lib/providerSettingsJson'
 import { cx } from '@/lib/cx'
 
@@ -651,9 +647,18 @@ function ProviderModelChips({ models, labels }: { models: ModelMapping; labels: 
   )
 }
 
-/** The two-step connection test result: direct connectivity, then the proxy pipeline. */
-function ProviderTestResultLines({ result }: { result: ProviderTestResult }) {
+/**
+ * The two-step connection test result: direct connectivity, then the proxy pipeline.
+ *
+ * The model under test leads the block. Without it a failure reads the same for
+ * every model, and a saved provider card is even worse: the test button sits on
+ * the card, not next to the model, so the verdict needs to name its subject.
+ * `testedModelId` covers callers that know what they asked for; the server's
+ * `modelUsed` wins when present because upstream may answer with a different id.
+ */
+function ProviderTestResultLines({ result, testedModelId }: { result: ProviderTestResult; testedModelId?: string }) {
   const t = useTranslation()
+  const testedModel = result.connectivity.modelUsed ?? testedModelId
   const lines = [
     {
       key: 'connectivity',
@@ -674,6 +679,11 @@ function ProviderTestResultLines({ result }: { result: ProviderTestResult }) {
   ]
   return (
     <div className="flex min-w-0 flex-col gap-0.5 break-words text-xs">
+      {testedModel && (
+        <span className="truncate font-mono text-[11px] text-[var(--color-text-tertiary)]" data-testid="provider-test-model">
+          {t('settings.providers.testModelUsed', { model: testedModel })}
+        </span>
+      )}
       {lines.map((line) => {
         const Icon = line.success ? CircleCheck : CircleAlert
         return (
@@ -1145,11 +1155,6 @@ function buildFallbackPreset(provider?: SavedProvider): ProviderPreset {
   }
 }
 
-function openExternalUrl(url: string) {
-  void getDesktopHost().shell.open(url)
-    .catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
-}
-
 function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode = false }: ProviderFormProps) {
   const { createProvider, updateProvider, testConfig, fetchModels } = useProviderStore()
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
@@ -1164,8 +1169,6 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   const availablePresets = loadedPresets.length > 0 ? loadedPresets : [fallbackPreset]
   // Retired presets must never be offered when adding a provider.
   const selectablePresets = selectableProviderPresets(availablePresets)
-  const regularPresets = selectablePresets.filter((p) => !p.featured)
-  const featuredPresets = selectablePresets.filter((p) => p.featured)
   const presetDefaultEnvKeys = useMemo(
     () => presets.flatMap((preset) => Object.keys(preset.defaultEnv ?? {})),
     [presets],
@@ -1229,8 +1232,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [saveFailed, setSaveFailed] = useState(false)
   const [credentialRequired, setCredentialRequired] = useState(false)
-  const [testResult, setTestResult] = useState<ProviderTestResult | null>(null)
-  const [isTesting, setIsTesting] = useState(false)
+  const [testState, setTestState] = useState<{ modelId: string; loading: boolean; result?: ProviderTestResult } | null>(null)
   const [fetchedModels, setFetchedModels] = useState<ProviderModelInfo[] | null>(null)
   const [modelsErrorCode, setModelsErrorCode] = useState<ProviderModelsErrorCode | null>(null)
   const [modelsErrorMessage, setModelsErrorMessage] = useState<string | null>(null)
@@ -1378,7 +1380,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     setDisableExperimentalBetas(false)
     setSupportsNestedToolResultMedia(true)
     setShowContextSettings(false)
-    setTestResult(null)
+    setTestState(null)
   }
 
   const requiresApiKey = selectedPreset.needsApiKey !== false
@@ -1389,8 +1391,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   const canSubmit = !compatibilityInvalid && name.trim() && baseUrl.trim() && (mode === 'edit' || !requiresApiKey || apiKey.trim()) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(selectedPreset.baseUrl)
-  const apiKeyUrl = isPresetDefaultEndpoint ? selectedPreset.apiKeyUrl?.trim() : undefined
-  const promoText = isPresetDefaultEndpoint ? selectedPreset.promoText?.trim() : undefined
+  // Setup guidance only (LM Studio / Ollama context-window advice). No referral
+  // link ships with a preset any more, so this is plain text, never a button.
+  const setupHint = isPresetDefaultEndpoint ? selectedPreset.setupHint?.trim() : undefined
   const displayedSettingsJson = showApiKey
     ? settingsJson
     : maskSettingsJsonSecrets(settingsJson)
@@ -1697,9 +1700,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
       selected={selectedPreset.id === preset.id}
       onClick={() => handlePresetChange(preset)}
     >
-      {preset.id === 'aruhub' && <img src={aruhubLogo} alt="" className="size-4 rounded-[var(--radius-sm)] object-contain" />}
       {presetLabel(preset)}
-      {preset.id === 'aruhub' && <Star size={12} className="fill-[var(--color-warning)] text-[var(--color-warning)]" aria-label={t('settings.providers.sponsor')} />}
       {preset.isNew && (
         <Badge tone="warning" size="xs" className="absolute -right-1 -top-2">
           {t('settings.providers.new')}
@@ -1805,29 +1806,39 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     onClose()
   }
 
-  const handleTest = async () => {
-    if (!baseUrl.trim() || !models.main.trim() || compatibilityInvalid) return
+  /**
+   * Runs the two-step probe against one model id.
+   *
+   * The model comes from the caller rather than `models.main`: a fetched model
+   * list is exactly where unverified ids sit, so the user must be able to probe
+   * one without making it the configured model first. `testState` carries the id
+   * so the result can say which model the verdict belongs to.
+   */
+  const runTest = async (modelId: string) => {
+    const testedModelId = modelId.trim()
+    if (!baseUrl.trim() || !testedModelId || compatibilityInvalid || testState?.loading) return
     const formCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
-    setIsTesting(true)
-    setTestResult(null)
+    const savedConfigUnchanged = mode === 'edit' && provider && !apiKey.trim() &&
+      baseUrl.trim() === provider.baseUrl.trim() &&
+      apiFormat === provider.apiFormat &&
+      authStrategy === provider.authStrategy &&
+      supportsNestedToolResultMedia === (provider.supportsNestedToolResultMedia ?? true) &&
+      JSON.stringify(formCompatibility) === JSON.stringify(provider.requestCompatibility)
+    // A saved provider borrows its stored key; a new one needs the typed key in
+    // hand, so refuse the probe before flipping any loading state.
+    if (!savedConfigUnchanged && requiresApiKey && !apiKey.trim()) return
+    setTestState({ modelId: testedModelId, loading: true })
     try {
       let result: ProviderTestResult
-      const savedConfigUnchanged = mode === 'edit' && provider && !apiKey.trim() &&
-        baseUrl.trim() === provider.baseUrl.trim() &&
-        apiFormat === provider.apiFormat &&
-        authStrategy === provider.authStrategy &&
-        supportsNestedToolResultMedia === (provider.supportsNestedToolResultMedia ?? true) &&
-        JSON.stringify(formCompatibility) === JSON.stringify(provider.requestCompatibility)
       if (savedConfigUnchanged && provider) {
         result = await useProviderStore.getState().testProvider(provider.id, {
-          modelId: models.main.trim(),
+          modelId: testedModelId,
         })
       } else {
-        if (requiresApiKey && !apiKey.trim()) return
         result = await testConfig({
           baseUrl: baseUrl.trim(),
           apiKey: apiKey.trim() || selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local',
-          modelId: models.main.trim(),
+          modelId: testedModelId,
           authStrategy,
           apiFormat,
           supportsNestedToolResultMedia,
@@ -1835,11 +1846,13 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           ...(formCompatibility ? { requestCompatibility: formCompatibility } : {}),
         })
       }
-      setTestResult(result)
+      setTestState({ modelId: testedModelId, loading: false, result })
     } catch {
-      setTestResult({ connectivity: { success: false, latencyMs: 0, error: t('settings.providers.requestFailed') } })
-    } finally {
-      setIsTesting(false)
+      setTestState({
+        modelId: testedModelId,
+        loading: false,
+        result: { connectivity: { success: false, latencyMs: 0, error: t('settings.providers.requestFailed') } },
+      })
     }
   }
 
@@ -1868,13 +1881,8 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
             <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.preset')}</span>
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap gap-1.5">
-                {regularPresets.map(renderPresetButton)}
+                {selectablePresets.map(renderPresetButton)}
               </div>
-              {featuredPresets.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-border)] pt-2">
-                  {featuredPresets.map(renderPresetButton)}
-                </div>
-              )}
             </div>
           </div>
         )}
@@ -1951,33 +1959,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           </div>
         </div>
 
-        {(apiKeyUrl || promoText) && (
+        {setupHint && (
           <div className="-mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
-            {apiKeyUrl && (
-              <button
-                type="button"
-                onClick={() => openExternalUrl(apiKeyUrl)}
-                className="group inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--color-surface-container)] px-2 text-[11px] font-medium leading-none text-[var(--color-text-accent)] transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus:shadow-[var(--shadow-focus-ring)]"
-              >
-                <KeyRound size={12} strokeWidth={2} aria-hidden="true" />
-                {t('settings.providers.getApiKey')}
-                <ArrowUpRight size={11} strokeWidth={2} aria-hidden="true" className="opacity-60 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
-              </button>
-            )}
-            {promoText && (
-              apiKeyUrl ? (
-                <button
-                  type="button"
-                  onClick={() => openExternalUrl(apiKeyUrl)}
-                  className="group inline-flex min-w-0 cursor-pointer items-start gap-1 text-left text-[11px] leading-5 text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-accent)] focus:outline-none focus:shadow-[var(--shadow-focus-ring)]"
-                >
-                  <span>{promoText}</span>
-                  <ArrowUpRight size={11} strokeWidth={2} aria-hidden="true" className="mt-1 shrink-0 opacity-50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
-                </button>
-              ) : (
-                <span className="text-[11px] leading-5 text-[var(--color-text-tertiary)]">{promoText}</span>
-              )
-            )}
+            <span className="text-[11px] leading-5 text-[var(--color-text-tertiary)]">{setupHint}</span>
           </div>
         )}
 
@@ -2012,9 +1996,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
           ) : fetchedModels && fetchedModels.length === 0 ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsEmpty')}</p>
           ) : fetchedModels ? (
-            <p className="mb-2 text-[11px] text-[var(--color-text-secondary)]">
-              {t('settings.providers.fetchModelsLoaded', { count: fetchedModels.length })}
-            </p>
+            <div className="mb-2 flex flex-col gap-0.5">
+              <p className="text-[11px] text-[var(--color-text-secondary)]">
+                {t('settings.providers.fetchModelsLoaded', { count: fetchedModels.length })}
+              </p>
+              <p className={FORM_HINT}>{t('settings.providers.fetchModelsProbeHint')}</p>
+            </div>
           ) : (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsSupportHint')}</p>
           )}
@@ -2044,6 +2031,22 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                     pickerLabel={pickLabel}
                     noMatchesLabel={t('model.noMatches')}
                     moreResultsLabel={t('settings.providers.fetchModelsMoreResults')}
+                    modelProbe={slot === 'main' && !browserMode
+                      ? {
+                          // Only the main slot carries the probe: the request the
+                          // probe sends is shaped by the editable compatibility
+                          // fields, which describe the model the user actually
+                          // runs. Other slots pick from the same list.
+                          modelId: testState?.modelId ?? null,
+                          loading: testState?.loading ?? false,
+                          succeeded: testState?.result
+                            ? testState.result.connectivity.success && testState.result.proxy?.success !== false
+                            : undefined,
+                          label: (modelId) => t('settings.providers.fetchModelsProbeAria', { model: modelId }),
+                          onProbe: (modelId) => void runTest(modelId),
+                          disabled: !canFetchModels || testState?.loading === true,
+                        }
+                      : undefined}
                   />
                   <Tooltip content={t('settings.providers.model1mSupportTooltip')} placement="bottom-start">
                     <label className="mt-1 inline-flex h-6 w-fit cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] px-1 text-xs text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]">
@@ -2247,12 +2250,12 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
 
         {/* Test connection */}
         {!browserMode && <div className="flex items-center gap-3">
-          <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={handleTest} loading={isTesting} disabled={!baseUrl.trim() || !models.main.trim() || compatibilityInvalid}>
+          <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={() => void runTest(models.main)} loading={testState?.loading ?? false} disabled={!baseUrl.trim() || !models.main.trim() || compatibilityInvalid}>
             {t('settings.providers.testConnection')}
           </Button>
-          {testResult && (
+          {testState?.result && (
             <div className="min-w-0 flex-1">
-              <ProviderTestResultLines result={testResult} />
+              <ProviderTestResultLines result={testState.result} testedModelId={testState.modelId} />
             </div>
           )}
         </div>}

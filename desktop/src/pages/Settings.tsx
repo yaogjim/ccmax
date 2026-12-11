@@ -45,7 +45,7 @@ import { VoiceInputSettings } from './settings/VoiceInputSettings'
 import { AboutSettings } from './settings/AboutSettings'
 import { SystemSettings } from './settings/SystemSettings'
 import { ProviderSettings } from './settings/ProviderSettings'
-import { useSettingsNavigationStore } from '../stores/settingsNavigationStore'
+import { useSettingsNavigationStore, isSettingsTabVisibleIn } from '../stores/settingsNavigationStore'
 
 export function Settings() {
   return getDesktopHost().isDesktop ? <DesktopSettings /> : <H5Settings />
@@ -79,9 +79,13 @@ export function DesktopSettings() {
   const activeTab = useUIStore((s) => s.activeSettingsTab)
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
-  const isSettingsTabVisible = useSettingsNavigationStore((s) => s.isSettingsTabVisible)
+  const navigationPreferences = useSettingsNavigationStore((s) => s.preferences)
   const resolveVisibleSettingsTab = useSettingsNavigationStore((s) => s.resolveVisibleSettingsTab)
   const t = useTranslation()
+
+  // Read from the subscribed preference map rather than the store method so the
+  // rail repaints the moment a switch in System is flipped.
+  const isTabVisible = (tab: SettingsTab) => isSettingsTabVisibleIn(navigationPreferences, tab)
 
   useEffect(() => {
     if (!pendingSettingsTab) return
@@ -113,9 +117,9 @@ export function DesktopSettings() {
         >
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)]">{t('settings.title')}</div>
           <div className="flex flex-col gap-px">
-            {SETTINGS_NAV.filter(({ tab }) => isSettingsTabVisible(tab)).map(navItem)}
+            {SETTINGS_NAV.filter(({ tab }) => isTabVisible(tab)).map(navItem)}
           </div>
-          {isSettingsTabVisible('about') ? (
+          {isTabVisible('about') ? (
             <>
               <div aria-hidden="true" className="mx-2.5 my-2 h-px shrink-0 bg-[var(--color-border)]" />
               {navItem(SETTINGS_NAV_ABOUT)}
@@ -148,6 +152,9 @@ export function DesktopSettings() {
             {activeTab === 'computerUse' && <ComputerUseSettings />}
             {activeTab === 'diagnostics' && <DiagnosticsSettings />}
             {activeTab === 'system' && <SystemSettings />}
+            {/* Locked off for good — its switch in System is disabled. The pane
+                is kept rather than deleted, and can still paint for the one
+                frame before the stored tab is resolved after hydration. */}
             {activeTab === 'about' && <AboutSettings />}
           </div>
         </div>

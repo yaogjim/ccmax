@@ -22,7 +22,10 @@ import {
   DEFAULT_SKILL_MARKET_PREFERENCES,
   useSettingsNavigationStore,
 } from '../../stores/settingsNavigationStore'
-import { resetSettingsNavigationStore } from '../../stores/settingsNavigationTestUtils'
+import {
+  resetSettingsNavigationStore,
+  showOptionalSettingsMenus,
+} from '../../stores/settingsNavigationTestUtils'
 
 describe('SystemSettings', () => {
   beforeEach(() => {
@@ -39,13 +42,72 @@ describe('SystemSettings', () => {
     expect(screen.getByRole('switch', { name: 'Terminal' })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: 'IM Adapters' })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: 'Pets' })).not.toBeChecked()
-    expect(screen.queryByRole('switch', { name: 'Trace' })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Call trajectory' })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: 'Diagnostics' })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: 'About' })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: 'Skills Market' })).not.toBeChecked()
     expect(screen.getByLabelText('Skills Market URL')).toHaveValue('')
     expect(screen.queryByRole('switch', { name: 'System' })).not.toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: 'Skills' })).not.toBeInTheDocument()
+  })
+
+  it('lists the closed About page as a switch that cannot be turned on', () => {
+    // Closed for good, not deleted: the row stays so the removal is legible,
+    // and it reads as off and disabled rather than as a control.
+    render(<SystemSettings />)
+
+    const about = screen.getByRole('switch', { name: 'About' })
+    expect(about).toBeDisabled()
+    expect(about).not.toBeChecked()
+    expect(about).toHaveAccessibleDescription('This page is closed and cannot be turned back on.')
+
+    fireEvent.click(about)
+
+    expect(about).not.toBeChecked()
+    expect(updateSettingsNavigationPreferences).not.toHaveBeenCalled()
+    expect(useSettingsNavigationStore.getState().preferences.about).toBe(false)
+  })
+
+  it('keeps a stored About preference from reopening the closed page', () => {
+    // An older build could have persisted `about: true`. It is shown as off and
+    // the pane stays out of the rail, so upgrading cannot resurrect it.
+    showOptionalSettingsMenus({ about: true })
+
+    render(<SystemSettings />)
+
+    expect(screen.getByRole('switch', { name: 'About' })).not.toBeChecked()
+    expect(useSettingsNavigationStore.getState().isSettingsTabVisible('about')).toBe(false)
+  })
+
+  it('refuses to persist a locked page being turned on', async () => {
+    resetSettingsNavigationStore({ hydrated: true })
+
+    await useSettingsNavigationStore.getState().setTabVisible('about', true)
+
+    expect(updateSettingsNavigationPreferences).not.toHaveBeenCalled()
+    expect(useSettingsNavigationStore.getState().preferences.about).toBe(false)
+  })
+
+  it('persists the call-trajectory switch that gates the session header', async () => {
+    updateSettingsNavigationPreferences.mockResolvedValueOnce({
+      ok: true,
+      preferences: {
+        settingsNavigation: {
+          ...DEFAULT_SETTINGS_NAVIGATION_PREFERENCES,
+          trace: true,
+        },
+      },
+    })
+
+    render(<SystemSettings />)
+    fireEvent.click(screen.getByRole('switch', { name: 'Call trajectory' }))
+
+    await waitFor(() => {
+      expect(updateSettingsNavigationPreferences).toHaveBeenCalledWith({ trace: true })
+    })
+    expect(useSettingsNavigationStore.getState().isTrajectoryViewEnabled()).toBe(true)
+    expect(screen.getByRole('switch', { name: 'Call trajectory' })).toBeChecked()
+    // The preference is an entry gate, not a Settings pane.
+    expect(useSettingsNavigationStore.getState().isSettingsTabVisible('trace')).toBe(false)
   })
 
   it('turns a hidden menu back on and persists the change', async () => {
