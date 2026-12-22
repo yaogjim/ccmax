@@ -66,16 +66,40 @@ it('honours a link that asks for the providers page', async () => {
   render(<H5Settings />)
   expect(await screen.findByTestId('provider-fixture-provider')).toBeInTheDocument()
 })
-it('edits saved providers without reading or overwriting stored keys or global settings', async () => {
+it('edits saved providers with server-side probes while never reading or overwriting stored keys', async () => {
   const update = vi.spyOn(providersApi, 'update').mockResolvedValue({ provider: saved })
+  const listed = vi.spyOn(providersApi, 'fetchModelsForProvider').mockResolvedValue({
+    ok: true, endpoint: 'https://fixture.example/v1/models', models: [{ id: 'fixture-model' }],
+  })
+  const unsavedFetch = vi.spyOn(providersApi, 'fetchModels')
   render(<ProviderSettings browserMode />)
   fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
   const dialog = within(screen.getByRole('dialog'))
+  // Settings JSON stays desktop configuration.
   expect(dialog.queryByRole('textbox', { name: 'Settings JSON' })).not.toBeInTheDocument()
-  expect(dialog.queryByRole('button', { name: 'Test Connection' })).not.toBeInTheDocument()
-  expect(dialog.queryByRole('button', { name: /Fetch Models/ })).not.toBeInTheDocument()
   expect(dialog.getByLabelText('API Key')).toHaveValue('')
   expect(providersApi.getSettings).not.toHaveBeenCalled()
+
+  // A blank key is the normal state here, so both probes have to work off the
+  // stored credential rather than offering nothing to press.
+  const test = vi.spyOn(providersApi, 'test').mockResolvedValue({
+    result: { connectivity: { success: true, latencyMs: 1 } },
+  })
+  const unsavedTest = vi.spyOn(providersApi, 'testConfig')
+  expect(dialog.getByRole('button', { name: 'Test Connection' })).toBeEnabled()
+  const fetchModels = dialog.getByRole('button', { name: /Fetch models/ })
+  expect(fetchModels).toBeEnabled()
+  fireEvent.click(fetchModels)
+  await waitFor(() => expect(listed).toHaveBeenCalledWith('fixture-provider'))
+  // The route that would need the browser to hold a key is not the one taken.
+  expect(unsavedFetch).not.toHaveBeenCalled()
+
+  fireEvent.click(dialog.getByRole('button', { name: 'Test Connection' }))
+  await waitFor(() => expect(test).toHaveBeenCalledWith('fixture-provider', { modelId: 'fixture-model' }))
+  expect(unsavedTest).not.toHaveBeenCalled()
+  // The saved configuration is what ran, so no "the form differs" caveat.
+  expect(dialog.queryByText(/this test runs against the configuration saved/)).not.toBeInTheDocument()
+
   fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(update).toHaveBeenCalled())
   expect(update.mock.calls[0]![0]).toBe('fixture-provider')

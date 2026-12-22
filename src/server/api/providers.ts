@@ -15,6 +15,7 @@
  * POST   /api/providers/:id/activate     — activate a saved provider
  * GET    /api/providers/:id/models       — read built-in OAuth model mapping
  * PUT    /api/providers/:id/models       — update built-in OAuth model mapping
+ * POST   /api/providers/:id/models       — list upstream models with the saved key
  * POST   /api/providers/official         — activate official (clear env)
  * POST   /api/providers/:id/test         — test a saved provider
  * POST   /api/providers/test             — test unsaved config
@@ -152,6 +153,11 @@ export async function handleProvidersApi(
 
     // /api/providers/:id/models — built-in OAuth provider model aliases
     if (action === 'models') {
+      // POST is the saved-provider catalogue probe; GET/PUT read and write the
+      // built-in OAuth model mapping, which only the desktop edits.
+      if (req.method === 'POST') {
+        return Response.json(await providerService.fetchModelsForProvider(id))
+      }
       if (req.method === 'GET') {
         const models = await providerService.getOfficialProviderModels(id)
         return Response.json({ models })

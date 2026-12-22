@@ -434,7 +434,7 @@ export function ProviderSettings({ browserMode = false }: { browserMode?: boolea
                   ) : null}
                   actions={(
                     <>
-                      {!browserMode && <Button variant="ghost" size="sm" onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>}
+                      <Button variant="ghost" size="sm" onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>
                       <Button variant="ghost" size="sm" onClick={() => setEditingProvider(provider)}>{t('settings.providers.edit')}</Button>
                     </>
                   )}
@@ -1156,7 +1156,7 @@ function buildFallbackPreset(provider?: SavedProvider): ProviderPreset {
 }
 
 function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode = false }: ProviderFormProps) {
-  const { createProvider, updateProvider, testConfig, fetchModels } = useProviderStore()
+  const { createProvider, updateProvider, testConfig, fetchModels, fetchModelsForProvider } = useProviderStore()
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
@@ -1620,7 +1620,41 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   }
   const hasModelsBaseUrl = Boolean(baseUrl.trim())
   const hasModelsApiKey = Boolean(apiKey.trim())
-  const canFetchModels = hasModelsBaseUrl && hasModelsApiKey
+  // The browser never receives a saved key, so the endpoint/protocol pair it
+  // cannot edit is what decides whether the stored key still applies. Matching
+  // the address alone is enough: `remoteProviderNeedsCredentials` already
+  // refuses a destination change without an explicit key.
+  const reusesSavedCredentials = mode === 'edit' && Boolean(provider) && !hasModelsApiKey &&
+    hasModelsBaseUrl && baseUrl.trim() === (provider?.baseUrl ?? '').trim()
+  // Probing needs a key from somewhere — typed here, or held by the server for
+  // the saved provider whose endpoint is still the one on screen.
+  const canProbeUpstream = hasModelsBaseUrl && (hasModelsApiKey || reusesSavedCredentials)
+  const canFetchModels = canProbeUpstream
+  // Parsing throws on a half-typed number, and the form has to keep rendering
+  // through that, so an invalid form simply has no comparable value.
+  const formCompatibility = compatibilityInvalid
+    ? null
+    : (() => {
+        try {
+          return apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
+        } catch {
+          return null
+        }
+      })()
+  // Everything an unsaved request would carry has to match the saved record
+  // before the stored key may stand in for a typed one: the saved-key probe
+  // route refuses overrides, so a form that differs describes a configuration
+  // the server cannot test.
+  const savedConfigUnchanged = mode === 'edit' && Boolean(provider) && !hasModelsApiKey &&
+    baseUrl.trim() === (provider?.baseUrl ?? '').trim() &&
+    apiFormat === provider?.apiFormat &&
+    // A saved record may omit the branch entirely; the form fills that gap from
+    // the preset, so compare against the same fallback instead of against an
+    // absent field — otherwise an untouched form always reads as changed.
+    authStrategy === (provider?.authStrategy ?? getPresetAuthStrategy(initialPreset)) &&
+    supportsNestedToolResultMedia === (provider?.supportsNestedToolResultMedia ?? true) &&
+    formCompatibility !== null &&
+    JSON.stringify(formCompatibility) === JSON.stringify(provider?.requestCompatibility)
   const handleFetchModels = async () => {
     if (!canFetchModels || isFetchingModels) return
     const requestId = modelsRequestRef.current + 1
@@ -1631,7 +1665,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
     try {
       // Upstream failures arrive as a resolved `ok: false`, so the catch below
       // only covers our own server being unreachable.
-      const result = await fetchModels({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() })
+      const result = reusesSavedCredentials && provider
+        ? await fetchModelsForProvider(provider.id)
+        : await fetchModels({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() })
       // The form moved on while we were probing — this answer describes a base
       // URL or key the user no longer has typed in.
       if (modelsRequestRef.current !== requestId) return
@@ -1817,20 +1853,18 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
   const runTest = async (modelId: string) => {
     const testedModelId = modelId.trim()
     if (!baseUrl.trim() || !testedModelId || compatibilityInvalid || testState?.loading) return
-    const formCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
-    const savedConfigUnchanged = mode === 'edit' && provider && !apiKey.trim() &&
-      baseUrl.trim() === provider.baseUrl.trim() &&
-      apiFormat === provider.apiFormat &&
-      authStrategy === provider.authStrategy &&
-      supportsNestedToolResultMedia === (provider.supportsNestedToolResultMedia ?? true) &&
-      JSON.stringify(formCompatibility) === JSON.stringify(provider.requestCompatibility)
+    // The browser never holds the saved key, so borrowing it from the server is
+    // its only route to an upstream probe; the desktop additionally requires the
+    // rest of the form to match what is saved before it does the same.
+    const probesSavedProvider = Boolean(provider) &&
+      (browserMode ? reusesSavedCredentials : savedConfigUnchanged)
     // A saved provider borrows its stored key; a new one needs the typed key in
     // hand, so refuse the probe before flipping any loading state.
-    if (!savedConfigUnchanged && requiresApiKey && !apiKey.trim()) return
+    if (!probesSavedProvider && requiresApiKey && !apiKey.trim()) return
     setTestState({ modelId: testedModelId, loading: true })
     try {
       let result: ProviderTestResult
-      if (savedConfigUnchanged && provider) {
+      if (probesSavedProvider && provider) {
         result = await useProviderStore.getState().testProvider(provider.id, {
           modelId: testedModelId,
         })
@@ -1969,7 +2003,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         <div>
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className={FORM_SECTION_LABEL}>{t('settings.providers.modelMapping')}</span>
-            {!browserMode && <Button
+            <Button
               variant="secondary"
               size="base"
               onClick={handleFetchModels}
@@ -1978,9 +2012,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
               icon={<CloudDownload size={14} strokeWidth={1.75} aria-hidden="true" />}
             >
               {t('settings.providers.fetchModels')}
-            </Button>}
+            </Button>
           </div>
-          {browserMode ? null : !hasModelsApiKey ? (
+          {!hasModelsApiKey && !reusesSavedCredentials ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsApiKeyHint')}</p>
           ) : !hasModelsBaseUrl ? (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsHint')}</p>
@@ -2031,7 +2065,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                     pickerLabel={pickLabel}
                     noMatchesLabel={t('model.noMatches')}
                     moreResultsLabel={t('settings.providers.fetchModelsMoreResults')}
-                    modelProbe={slot === 'main' && !browserMode
+                    modelProbe={slot === 'main'
                       ? {
                           // Only the main slot carries the probe: the request the
                           // probe sends is shaped by the editable compatibility
@@ -2044,7 +2078,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
                             : undefined,
                           label: (modelId) => t('settings.providers.fetchModelsProbeAria', { model: modelId }),
                           onProbe: (modelId) => void runTest(modelId),
-                          disabled: !canFetchModels || testState?.loading === true,
+                          disabled: !canProbeUpstream || testState?.loading === true,
                         }
                       : undefined}
                   />
@@ -2249,16 +2283,23 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, browserMode
         </div>
 
         {/* Test connection */}
-        {!browserMode && <div className="flex items-center gap-3">
-          <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={() => void runTest(models.main)} loading={testState?.loading ?? false} disabled={!baseUrl.trim() || !models.main.trim() || compatibilityInvalid}>
-            {t('settings.providers.testConnection')}
-          </Button>
-          {testState?.result && (
-            <div className="min-w-0 flex-1">
-              <ProviderTestResultLines result={testState.result} testedModelId={testState.modelId} />
-            </div>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-3">
+            <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={() => void runTest(models.main)} loading={testState?.loading ?? false} disabled={!baseUrl.trim() || !models.main.trim() || compatibilityInvalid || !canProbeUpstream}>
+              {t('settings.providers.testConnection')}
+            </Button>
+            {testState?.result && (
+              <div className="min-w-0 flex-1">
+                <ProviderTestResultLines result={testState.result} testedModelId={testState.modelId} />
+              </div>
+            )}
+          </div>
+          {/* The server probes the saved record, so say so when the form on
+              screen describes something else. */}
+          {browserMode && reusesSavedCredentials && !savedConfigUnchanged && (
+            <p className={FORM_HINT}>{t('h5Settings.savedProbeHint')}</p>
           )}
-        </div>}
+        </div>
 
         {/* Settings JSON stays on the trusted desktop. */}
         {!browserMode && <div>

@@ -4,7 +4,13 @@ import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '..
 export type ApiRequestContext = { remoteBrowser?: boolean }
 const READ_SETTINGS = ['alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language']
 const WRITE_SETTINGS = new Set(['language', 'chatSendBehavior', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'outputStyle', 'autoQuestion'])
-const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder'])
+const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'presets', 'auth-status', 'official', 'reorder'])
+// The only server-side fetch the browser may trigger. Every other reserved path
+// either reads desktop state (`settings`, `cc-switch`) or writes configuration
+// the browser has no business touching. A probe returns reachability and a model
+// list, never the credential: `:id/test` and `:id/models` resolve the saved key
+// on the server, `test`/`models` use the key the caller just typed.
+const PROVIDER_PROBE_PATHS = new Set(['test', 'models'])
 const REMOTE_COMPATIBILITY_KEYS = new Set(['maxOutputTokens', 'outputTokenLimit', 'outputTokenField', 'sampling', 'reasoning', 'parallelTools', 'structuredOutput'])
 
 /** The browser replaces the fields it can edit, while hidden extensions stay on the desktop. */
@@ -22,9 +28,17 @@ export function remoteProviderRouteAllowed(parts: string[], method: string): boo
     if (['presets', 'auth-status'].includes(id)) return method === 'GET'
     if (id === 'official') return method === 'POST'
     if (id === 'reorder') return method === 'PUT'
+    if (PROVIDER_PROBE_PATHS.has(id)) return method === 'POST'
     return !RESERVED_PROVIDER_PATHS.has(id) && ['GET', 'PUT', 'DELETE'].includes(method)
   }
-  return parts.length === 4 && !RESERVED_PROVIDER_PATHS.has(id) && parts[3] === 'activate' && method === 'POST'
+  if (parts.length !== 4) return false
+  if (RESERVED_PROVIDER_PATHS.has(id)) return false
+  // `POST :id/models` reports the catalogue a saved provider publishes; the
+  // GET/PUT pair on that same path edits the built-in OAuth model mapping and
+  // stays on the desktop. `:id/test` borrows the saved key, so neither route
+  // ever hands a credential to the browser.
+  if (PROVIDER_PROBE_PATHS.has(parts[3]!)) return method === 'POST'
+  return parts[3] === 'activate' && method === 'POST'
 }
 
 export function remoteSettingsRouteAllowed(parts: string[], method: string): boolean {

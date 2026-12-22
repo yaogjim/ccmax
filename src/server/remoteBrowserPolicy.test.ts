@@ -10,6 +10,22 @@ test('remote settings boundary permits only intended provider routes and General
   expect(remoteProviderRouteAllowed(parts('/api//providers/settings/'), 'GET')).toBe(false)
   expect(remoteProviderRouteAllowed(parts('/api/providers/id/extra'), 'DELETE')).toBe(false)
   expect(remoteProviderRouteAllowed(parts('/api/providers/id/activate'), 'POST')).toBe(true)
+  // Probes are the one server-side fetch the browser may trigger: they answer with
+  // reachability and a model list, and resolve the saved key on the server.
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/test'), 'POST')).toBe(true)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/test'), 'GET')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/models'), 'POST')).toBe(true)
+  // GET/PUT on that same path edit the built-in OAuth model mapping, which is
+  // desktop configuration the browser must not read or rewrite.
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/models'), 'GET')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/models'), 'PUT')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/test'), 'POST')).toBe(true)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/test'), 'GET')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/models'), 'POST')).toBe(true)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/models'), 'GET')).toBe(false)
+  // A probe is not an escape hatch for the routes that stay desktop-only.
+  expect(remoteProviderRouteAllowed(parts('/api/providers/id/test/extra'), 'POST')).toBe(false)
+  expect(remoteProviderRouteAllowed(parts('/api/providers/cc-switch/scan'), 'GET')).toBe(false)
   expect(remoteSettingsRouteAllowed(parts('/api/settings/user/extra'), 'PUT')).toBe(false)
   expect(validateRemoteSettingsPatch({ hooks: {} })).toBe(false)
   expect(validateRemoteSettingsPatch({ alwaysThinkingEnabled: 'true' })).toBe(false)

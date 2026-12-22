@@ -98,4 +98,13 @@ export const providersApi = {
   fetchModels(input: ProviderModelsInput) {
     return api.post<ProviderModelsResult>('/api/providers/models', input)
   },
+
+  /**
+   * Same catalogue probe, but the server borrows the saved provider's key. The
+   * browser never holds that key, so this is the only way the H5 settings page
+   * can offer a picker for an already-saved provider.
+   */
+  fetchModelsForProvider(id: string) {
+    return api.post<ProviderModelsResult>(`/api/providers/${id}/models`, {})
+  },
 }

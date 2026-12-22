@@ -132,6 +132,10 @@ describe('remote browser API routing', () => {
     for (const pathname of ['/api/providers/settings', '/api/providers/cc-switch/scan', '/api/settings/project', '/api/settings/user/extra']) {
       expect((await request(pathname)).status).toBe(403)
     }
+    // The model-mapping pair stays desktop-only even though POST on the same
+    // path is now a permitted probe.
+    expect((await request(`/api/providers/${provider.id}/models`)).status).toBe(403)
+    expect((await request(`/api/providers/${provider.id}/models`, 'PUT', { models: {} })).status).toBe(403)
     for (const patch of [null, [], 'invalid', { env: { API_KEY: 'forbidden' } }, { alwaysThinkingEnabled: 'true' }]) {
       expect((await request('/api/settings/user', 'PUT', patch)).status).toBe(400)
     }
@@ -149,5 +153,26 @@ describe('remote browser API routing', () => {
     expect(ProviderService.prototype.addProvider).not.toHaveBeenCalled()
     // Non-settings APIs retain the existing router behavior under remote context.
     expect((await request('/api/nonexistent')).status).toBe(404)
+  })
+
+  test('runs provider probes for the browser without handing it a saved key', async () => {
+    const tested = spyOn(ProviderService.prototype, 'testProvider').mockResolvedValue({ connectivity: { success: true, latencyMs: 1 } })
+    const listed = spyOn(ProviderService.prototype, 'fetchModelsForProvider').mockResolvedValue({
+      ok: true, models: [{ id: 'fixture-model' }], endpoint: 'https://fixture.invalid/v1/models',
+    })
+
+    const testResponse = await request(`/api/providers/${provider.id}/test`, 'POST', { modelId: 'fixture-model' })
+    expect(testResponse.status).toBe(200)
+    // Only the model id crosses the wire; the key is resolved from the saved record.
+    expect(tested).toHaveBeenCalledWith(provider.id, { modelId: 'fixture-model' })
+
+    const modelsResponse = await request(`/api/providers/${provider.id}/models`, 'POST', {})
+    expect(modelsResponse.status).toBe(200)
+    expect(await modelsResponse.json()).toEqual({ ok: true, models: [{ id: 'fixture-model' }], endpoint: 'https://fixture.invalid/v1/models' })
+    expect(listed).toHaveBeenCalledWith(provider.id)
+
+    // An unsaved-config probe now reaches its handler instead of the policy gate;
+    // the 400 is the handler's own validation, not a 403.
+    expect((await request('/api/providers/models', 'POST', { baseUrl: 'https://fixture.invalid' })).status).toBe(400)
   })
 })

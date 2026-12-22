@@ -50,6 +50,7 @@ type ProviderStore = {
   scanCcSwitch: () => Promise<CcSwitchScanResult>
   importCcSwitch: (sourceIds: string[]) => Promise<CcSwitchImportResult>
   fetchModels: (input: ProviderModelsInput) => Promise<ProviderModelsResult>
+  fetchModelsForProvider: (id: string) => Promise<ProviderModelsResult>
 }
 
 function defaultProviderOrder(providers: SavedProvider[]): string[] {
@@ -322,5 +323,9 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
 
   fetchModels: async (input) => {
     return providersApi.fetchModels(input)
+  },
+
+  fetchModelsForProvider: async (id) => {
+    return providersApi.fetchModelsForProvider(id)
   },
 }))

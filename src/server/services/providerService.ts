@@ -68,6 +68,10 @@ import {
   type NetworkSettings,
 } from './networkSettings.js'
 import { normalizeModelStringForAPI } from '../../utils/model/model.js'
+import {
+  fetchProviderModels,
+  type FetchProviderModelsResult,
+} from './providerModelCatalog.js'
 import type {
   SavedProvider,
   ProvidersIndex,
@@ -752,6 +756,27 @@ export class ProviderService {
       presetId: provider.presetId,
       supportsNestedToolResultMedia: provider.supportsNestedToolResultMedia,
       requestCompatibility: provider.requestCompatibility,
+    })
+  }
+
+  /**
+   * List the catalogue a saved provider publishes on its own Base URL.
+   *
+   * The browser cannot read a saved key, so it also cannot pass one to
+   * `POST /api/providers/models`; resolving the stored key here is what makes the
+   * model picker work in the H5 settings page. Credential resolution matches
+   * `testProvider` exactly, so a probe that succeeds here describes the same
+   * request the runtime would send.
+   */
+  async fetchModelsForProvider(id: string): Promise<FetchProviderModelsResult> {
+    const provider = await this.getProvider(id)
+    const authStrategy = provider.authStrategy ?? getPresetAuthStrategy(provider.presetId)
+    const presetDefaultEnv = getPresetDefaultEnv(provider.presetId)
+    const apiKey = resolveProviderApiKey(provider, presetDefaultEnv)
+      || (authStrategy === 'dual_dummy' ? 'dummy' : '')
+    return fetchProviderModels({
+      baseUrl: provider.baseUrl ?? '',
+      apiKey,
     })
   }
 

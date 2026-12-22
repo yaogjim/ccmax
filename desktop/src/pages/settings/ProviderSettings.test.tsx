@@ -149,6 +149,32 @@ describe('retired sponsor providers', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
+  it('probes a saved provider from the browser while the key stays on the server', async () => {
+    const provider = { ...savedProviders[0]!, apiKey: '' }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: null })
+    const test = vi.spyOn(useProviderStore.getState(), 'testProvider').mockResolvedValue({
+      connectivity: { success: true, latencyMs: 1 },
+    })
+    const models = vi.spyOn(providersApi, 'fetchModelsForProvider').mockResolvedValue({
+      ok: true,
+      endpoint: 'https://www.xuanshuapi.com/v1/models',
+      models: [{ id: 'claude-sonnet-5' }],
+    })
+    render(<ProviderSettings browserMode />)
+
+    const card = within(await screen.findByTestId(`provider-${provider.id}`))
+    fireEvent.click(card.getByRole('button', { name: 'Test' }))
+    await waitFor(() => expect(test).toHaveBeenCalledWith(provider.id))
+
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    // The browser is never given the saved key, so the blank field is the normal
+    // state — the button has to work from the stored credential instead.
+    expect(dialog.getAllByPlaceholderText('sk-...')[0]).toHaveValue('')
+    fireEvent.click(dialog.getByRole('button', { name: /Fetch models/ }))
+    await waitFor(() => expect(models).toHaveBeenCalledWith(provider.id))
+  })
+
   it('loads saved providers while hiding their add-provider chips', async () => {
     render(<ProviderSettings />)
     for (const provider of savedProviders) {
